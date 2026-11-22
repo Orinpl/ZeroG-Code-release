@@ -12,20 +12,23 @@
 
 ---
 
-## 最新版本（`v0.7.11`）
+## 最新版本（`v0.7.12`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.11.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.11` |
+| `dist/zerog-code-0.7.12.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.12` |
 | `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.7.0` |
+| `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
+| `remote-relay/` | 零依赖自建 VPS 远程中继服务（`server.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.0.0` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排模块、MCP 服务及解压版 Chrome 拓展 | `2.7.0` |
-| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.11` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.11` |
+| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.12` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.12` |
 
 ---
 
 ## 核心特性
 
+- **手机远程查看与双向操控（`/remote` · 自建 VPS 中继 + Mobile PWA + Android APK）**：在 VS Code 内一键开启 ZeroG Remote，通过自建零依赖 VPS 中继（支持共享 Access Key 与多用户独立账号 `users.json`），手机扫码或输 6 位配对码即可实时同步查看全部桌面标签页流式输出、发消息/传图/中途 `⚡ Steer`/停止、远程审批工具权限、切换模型与模式、新建/切换标签页与加载历史对话，并支持随时切换「仅查看」模式或踢出设备。
 - **多标签并行工作区**：右侧编辑器分组独立并行多会话，标签标题自动跟随主题，窗口重载后完整恢复。
 - **插件内账号登录与一键切换（`/login`、`/switch`、`/account`、`/logout`）**：基于 `agy acp` 官方认证协议，检测到 `agy` 未登录时在对话框上方展示轻提示登录胶囊，支持一键浏览器 OAuth 登录/切号（自动清空旧额度缓存、重连全部标签页并刷新 `/usage`），并提供企业号与终端登录回退。
 - **CLI + Gemini Web 双通道协同（`/web`、`/cli`、`/sync`、`/pull`）**：单标签内无缝切换本地 `agy` CLI 与浏览器端 `gemini.google.com`（`4 Neon`、`4 Carbon`、`4 Hydrogen`），本地零 Token 消耗执行代码读写/检索/命令/MCP 与多并发 `web_subagent`，并支持无 CLI 时的 Web-only 独立模式。

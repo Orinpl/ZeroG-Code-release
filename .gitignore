@@ -20,3 +20,7 @@ bridge.pid
 *.log
 .env
 .env.*
+remote-relay/config.json
+remote-relay/users.json
+*.keystore
+*.idsig

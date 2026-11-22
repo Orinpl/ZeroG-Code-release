@@ -1,0 +1,12 @@
+{
+  "host": "0.0.0.0",
+  "port": 18766,
+  "publicUrl": "",
+  "trustProxy": true,
+  "accessKey": "replace-with-a-strong-random-key",
+  "usersFile": "./users.json",
+  "pairCodeTtlMs": 900000,
+  "roomGraceMs": 90000,
+  "maxEventRing": 250,
+  "maxRooms": 200
+}

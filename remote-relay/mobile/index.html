@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1117" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>ZeroG Remote</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <!-- Pairing / Login Screen -->
+  <section id="pairView" class="pair-view">
+    <div class="pair-card">
+      <div class="pair-brand">
+        <img src="/icon.svg" width="44" height="44" alt="ZeroG" />
+        <div>
+          <h1>ZeroG Remote</h1>
+          <p class="pair-sub">随时随地查看并操控电脑端 ZeroG Code 对话</p>
+        </div>
+      </div>
+
+      <div id="pairAutoStatus" class="pair-status hidden"></div>
+
+      <form id="pairCodeForm" class="pair-form" autocomplete="off">
+        <label class="field-label" for="pairCodeInput">6 位配对码（在 VS Code Remote 面板查看）</label>
+        <input
+          id="pairCodeInput"
+          class="code-input"
+          type="text"
+          inputmode="numeric"
+          maxlength="7"
+          placeholder="000 000"
+          autocomplete="one-time-code"
+        />
+        <label class="field-label" for="deviceLabelInput">本机备注名（可选）</label>
+        <input
+          id="deviceLabelInput"
+          class="text-input"
+          type="text"
+          maxlength="36"
+          placeholder="例如：我的 iPhone"
+        />
+        <button id="pairSubmitBtn" type="submit" class="primary-btn">连接电脑</button>
+      </form>
+
+      <div class="pair-divider"><span>或者粘贴配对链接</span></div>
+
+      <form id="pairLinkForm" class="pair-link-form" autocomplete="off">
+        <input
+          id="pairLinkInput"
+          class="text-input"
+          type="url"
+          placeholder="https://.../?r=zg_...&t=..."
+        />
+        <button type="submit" class="secondary-btn">链接登录</button>
+      </form>
+
+      <div id="pairError" class="pair-error hidden"></div>
+      <div id="nativeServerBar" class="hidden" style="margin-top:12px;text-align:center">
+        <button id="nativeServerBtn" type="button" class="secondary-btn" style="width:100%">⚙ 切换中继服务器</button>
+      </div>
+      <p class="pair-tip">提示：直接用手机相机扫描 VS Code 里的二维码可一键免输配对。</p>
+    </div>
+  </section>
+
+  <!-- Main Remote Workspace -->
+  <section id="appView" class="app-view hidden">
+    <!-- Top Header -->
+    <header class="topbar">
+      <button id="tabSwitcherBtn" class="tab-switcher-btn" type="button">
+        <span id="connDot" class="conn-dot offline" title="连接状态"></span>
+        <div class="tab-title-wrap">
+          <div id="headerTitle" class="header-title">ZeroG Code</div>
+          <div id="headerSub" class="header-sub">连接中...</div>
+        </div>
+        <span id="globalPermBadge" class="badge-alert hidden">!</span>
+        <svg class="chev" width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+          <path d="M4.47 6.47a.75.75 0 0 1 1.06 0L8 8.94l2.47-2.47a.75.75 0 1 1 1.06 1.06l-3 3a.75.75 0 0 1-1.06 0l-3-3a.75.75 0 0 1 0-1.06Z"/>
+        </svg>
+      </button>
+
+      <div class="topbar-actions">
+        <button id="newTabBtn" class="icon-btn" type="button" title="在电脑新建标签页">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2Z"/>
+          </svg>
+        </button>
+        <button id="connBtn" class="icon-btn" type="button" title="连接与设备信息">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z"/>
+            <path fill-rule="evenodd" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1ZM2.5 8a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Banners -->
+    <div id="offlineBanner" class="banner banner-warn hidden">电脑端暂时离线，正在等待重连…</div>
+    <div id="readOnlyBanner" class="banner banner-info hidden">当前为「仅查看」模式（可在电脑端切换为完整操控）</div>
+
+    <!-- Main Scrollable Message Stream -->
+    <main id="streamScroll" class="stream-scroll">
+      <div id="emptyState" class="empty-state hidden">
+        <img src="/icon.svg" width="40" height="40" alt="ZeroG" />
+        <div class="empty-title">准备就绪</div>
+        <div id="emptySub" class="empty-sub">发送消息即可实时同步到电脑端执行</div>
+      </div>
+
+      <div id="messagesList" class="messages-list"></div>
+      <div id="planBanner" class="plan-card hidden"></div>
+      <div id="workingRow" class="working-row hidden">
+        <span class="spinner"></span>
+        <span id="workingText">Working…</span>
+        <span id="workingTimer" class="working-timer"></span>
+      </div>
+    </main>
+
+    <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" type="button">↓ 最新</button>
+
+    <!-- Sticky Pending Permissions Tray -->
+    <div id="permTray" class="perm-tray hidden"></div>
+
+    <!-- Bottom Composer -->
+    <footer class="composer">
+      <div id="acPopup" class="ac-popup hidden"></div>
+      <div id="imagePreviewBar" class="img-preview-bar hidden"></div>
+
+      <div class="composer-meta-row">
+        <button id="modelChipBtn" class="meta-pill" type="button">
+          <span id="modelChipLabel">Model</span>
+          <span class="pill-caret">▾</span>
+        </button>
+        <button id="modeChipBtn" class="meta-pill" type="button">
+          <span id="modeDot" class="mode-dot"></span>
+          <span id="modeChipLabel">Accept edits</span>
+          <span class="pill-caret">▾</span>
+        </button>
+        <span id="usageChip" class="usage-chip hidden"></span>
+      </div>
+
+      <div class="composer-input-row">
+        <label class="attach-btn" title="添加图片">
+          <input id="imageFileInput" type="file" accept="image/*" multiple hidden />
+          <svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M2.5 3A1.5 1.5 0 0 0 1 4.5v7A1.5 1.5 0 0 0 2.5 13h11a1.5 1.5 0 0 0 1.5-1.5v-7A1.5 1.5 0 0 0 13.5 3h-11Zm0 1.5h11v5.09l-2.22-2.22a.75.75 0 0 0-1.06 0L7.5 10.09 5.78 8.37a.75.75 0 0 0-1.06 0L2.5 10.59V4.5Zm3 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z"/>
+          </svg>
+        </label>
+        <textarea
+          id="promptInput"
+          class="prompt-input"
+          rows="1"
+          placeholder="发消息给电脑上的 ZeroG…（支持 @文件 /命令）"
+        ></textarea>
+        <button id="steerBtn" class="steer-btn hidden" type="button" title="中途纠偏 (Steer)">⚡</button>
+        <button id="sendOrStopBtn" class="send-btn" type="button" title="发送 / 停止">
+          <svg id="sendIcon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8 2.25a.75.75 0 0 1 .53.22l4.25 4.25a.75.75 0 1 1-1.06 1.06L8.75 4.81v8.44a.75.75 0 0 1-1.5 0V4.81L4.28 7.78a.75.75 0 0 1-1.06-1.06l4.25-4.25A.75.75 0 0 1 8 2.25Z"/>
+          </svg>
+          <svg id="stopIcon" class="hidden" width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+            <rect x="3" y="3" width="10" height="10" rx="2"/>
+          </svg>
+        </button>
+      </div>
+    </footer>
+  </section>
+
+  <!-- Toast Notice -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Bottom Sheet Overlay -->
+  <div id="sheetBackdrop" class="sheet-backdrop hidden"></div>
+  <div id="sheetModal" class="sheet-modal hidden" role="dialog" aria-modal="true">
+    <div class="sheet-handle"></div>
+    <div class="sheet-header">
+      <div id="sheetTitle" class="sheet-title"></div>
+      <button id="sheetCloseBtn" class="sheet-close" type="button">✕</button>
+    </div>
+    <div id="sheetBody" class="sheet-body"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

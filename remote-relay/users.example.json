@@ -1,0 +1,12 @@
+{
+  "users": {
+    "alice": {
+      "password": "replace-with-alice-password",
+      "note": "Personal laptop"
+    },
+    "bob": {
+      "password": "replace-with-bob-password",
+      "note": "Teammate"
+    }
+  }
+}

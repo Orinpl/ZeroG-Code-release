@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.12
+- **ZeroG Remote — Mobile Viewing & Full Bidirectional Control via Self-Hosted VPS Relay (`src/remoteController.js`, `src/remotePanel.js`, `src/qrSvg.js`, `src/chatPanel.js`, `media/chat.js`, `extension.js`, `remote-relay/`, `remote-android/`)**:
+  - **Self-Hosted Multi-User VPS Relay (`remote-relay/server.mjs`)**: zero-dependency Node.js (>= 18) SSE + JSON POST relay server with `deploy.sh` (systemd one-command installer), `Dockerfile`, Nginx/Caddy HTTPS reverse-proxy guides, shared Access Key (`ZEROG_RELAY_KEY`) and hot-reloaded multi-user credentials (`users.json`), strict room isolation, rate-limited 6-digit pairing codes, and purely in-memory transient forwarding (no chat transcripts written to disk).
+  - **VS Code One-Click Control Panel & Status Bar Integration (`/remote`, `agyTabs.openRemotePanel`, `agyTabs.toggleRemote`)**: dedicated ZeroG Remote webview panel with one-click connect/disconnect, offline pure-JS SVG QR code generator (`src/qrSvg.js`), 6-digit pairing code, server health test, live full-control vs. read-only switch, connected mobile device list with kick/token-rotation controls, and VS Code `SecretStorage` for relay keys/passwords.
+  - **Full Bidirectional Desktop ↔ Mobile Sync**: real-time streaming of all open tabs, thoughts, Markdown replies, tool calls, plans, and errors; mobile control supports sending prompts (with image uploads & `@` file search), queueing / `⚡ Steer` mid-run redirection, stopping turns, live tool permission approval/denial synced to desktop, model/effort/mode switching, tab management, and loading past conversations.
+  - **Mobile PWA & Signed Android APK (`remote-relay/mobile/`, `remote-android/`, `dist/zerog-remote-1.0.0.apk`)**: zero-install responsive dark PWA plus a lightweight (~113 KB) native Android APK with configurable VPS server dialog, native gallery image chooser, native clipboard copy, vibration alerts on permission prompts, and share-link auto-pairing.
+
 ## 0.7.11
 - **In-Plugin Antigravity (`agy`) Account Sign-In, Account Switching & Subtle Unauthenticated Hint (`src/acpClient.js`, `src/chatPanel.js`, `extension.js`, `package.json`, `media/chat.js`, `media/chat.css`)**:
   - Added documented ACP authentication RPC support (`authenticate` / `auth/login` and `logout` / `auth/logout`) and centralized auth state tracking across all open tabs (`ChatPanelManager`).

@@ -1,0 +1,1038 @@
+#!/usr/bin/env node
+/**
+ * ZeroG Code Remote Relay Server (zero external dependencies, Node >= 18)
+ *
+ * Bridges VS Code ZeroG Code extension instances (Host) and Mobile Web clients (Phone)
+ * over standard HTTP/HTTPS SSE + JSON POST so it works reliably behind Nginx, Caddy,
+ * Cloudflare, or direct VPS deployments.
+ *
+ * Security & Multi-User Features:
+ * - Optional shared access key(s) (ZEROG_RELAY_KEY) and/or multi-user credentials
+ *   (ZEROG_RELAY_USERS / users.json) so multiple users can safely share one VPS.
+ * - Cryptographically random roomId, hostToken, pairToken, and rate-limited 6-digit pairCode.
+ * - Strict room isolation; zero chat content persisted to disk (in-memory transient ring buffer).
+ */
+
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const MOBILE_DIR = path.join(__dirname, 'mobile');
+const RELAY_VERSION = '1.0.0';
+
+// ─── Configuration Loading ───
+function loadJsonIfExists(filePath) {
+  try {
+    if (filePath && fs.existsSync(filePath)) {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    }
+  } catch (err) {
+    console.error(`[relay] Failed to parse ${filePath}:`, err.message);
+  }
+  return null;
+}
+
+const configPath = process.env.ZEROG_RELAY_CONFIG || path.join(__dirname, 'config.json');
+const fileConfig = loadJsonIfExists(configPath) || {};
+
+const CONFIG = {
+  host: process.env.HOST || fileConfig.host || '0.0.0.0',
+  port: Number(process.env.PORT || fileConfig.port || 18766),
+  publicUrl: String(process.env.PUBLIC_URL || fileConfig.publicUrl || '').replace(/\/+$/, ''),
+  trustProxy: String(process.env.TRUST_PROXY ?? fileConfig.trustProxy ?? 'true').toLowerCase() !== 'false',
+  tlsCert: process.env.TLS_CERT || fileConfig.tlsCert || '',
+  tlsKey: process.env.TLS_KEY || fileConfig.tlsKey || '',
+  usersFile: process.env.ZEROG_USERS_FILE || fileConfig.usersFile || path.join(__dirname, 'users.json'),
+  pairCodeTtlMs: Number(process.env.PAIR_CODE_TTL_MS || fileConfig.pairCodeTtlMs || 15 * 60 * 1000),
+  roomGraceMs: Number(process.env.ROOM_GRACE_MS || fileConfig.roomGraceMs || 90 * 1000),
+  maxEventRing: Number(process.env.MAX_EVENT_RING || fileConfig.maxEventRing || 250),
+  maxRooms: Number(process.env.MAX_ROOMS || fileConfig.maxRooms || 200),
+};
+
+// Parse static access keys
+function parseAccessKeys() {
+  const keys = new Set();
+  const rawEnv = process.env.ZEROG_RELAY_KEY || '';
+  for (const k of rawEnv.split(',').map((s) => s.trim()).filter(Boolean)) keys.add(k);
+  if (typeof fileConfig.accessKey === 'string' && fileConfig.accessKey.trim()) {
+    keys.add(fileConfig.accessKey.trim());
+  }
+  if (Array.isArray(fileConfig.accessKeys)) {
+    for (const k of fileConfig.accessKeys) {
+      if (typeof k === 'string' && k.trim()) keys.add(k.trim());
+    }
+  }
+  return keys;
+}
+
+function parseEnvUsers() {
+  const users = new Map();
+  const raw = (process.env.ZEROG_RELAY_USERS || '').trim();
+  if (raw) {
+    if (raw.startsWith('{')) {
+      try {
+        const obj = JSON.parse(raw);
+        for (const [u, p] of Object.entries(obj || {})) {
+          if (u && typeof p === 'string' && p) users.set(u.trim(), p);
+          else if (u && p && typeof p.password === 'string' && p.password) users.set(u.trim(), p.password);
+        }
+      } catch (err) {
+        console.error('[relay] Invalid JSON in ZEROG_RELAY_USERS:', err.message);
+      }
+    } else {
+      for (const pair of raw.split(',')) {
+        const idx = pair.indexOf(':');
+        if (idx > 0) {
+          const u = pair.slice(0, idx).trim();
+          const p = pair.slice(idx + 1).trim();
+          if (u && p) users.set(u, p);
+        }
+      }
+    }
+  }
+  if (fileConfig.users && typeof fileConfig.users === 'object') {
+    for (const [u, v] of Object.entries(fileConfig.users)) {
+      if (typeof v === 'string' && v) users.set(u.trim(), v);
+      else if (v && typeof v.password === 'string' && v.password) users.set(u.trim(), v.password);
+    }
+  }
+  return users;
+}
+
+const STATIC_ACCESS_KEYS = parseAccessKeys();
+const STATIC_USERS = parseEnvUsers();
+let cachedFileUsers = new Map();
+let cachedFileUsersMtime = 0;
+
+function getUsersMap() {
+  try {
+    if (CONFIG.usersFile && fs.existsSync(CONFIG.usersFile)) {
+      const st = fs.statSync(CONFIG.usersFile);
+      if (st.mtimeMs !== cachedFileUsersMtime) {
+        cachedFileUsersMtime = st.mtimeMs;
+        const parsed = loadJsonIfExists(CONFIG.usersFile);
+        const next = new Map();
+        const src = parsed?.users && typeof parsed.users === 'object' ? parsed.users : parsed;
+        if (src && typeof src === 'object') {
+          for (const [u, v] of Object.entries(src)) {
+            if (typeof v === 'string' && v) next.set(u.trim(), v);
+            else if (v && typeof v.password === 'string' && v.password && v.disabled !== true) {
+              next.set(u.trim(), v.password);
+            }
+          }
+        }
+        cachedFileUsers = next;
+      }
+    } else {
+      cachedFileUsers = new Map();
+      cachedFileUsersMtime = 0;
+    }
+  } catch (_) {}
+
+  const merged = new Map(STATIC_USERS);
+  for (const [u, p] of cachedFileUsers) merged.set(u, p);
+  return merged;
+}
+
+function getAuthPolicy() {
+  const users = getUsersMap();
+  const hasKeys = STATIC_ACCESS_KEYS.size > 0;
+  const hasUsers = users.size > 0;
+  return {
+    authRequired: hasKeys || hasUsers,
+    supportsKey: hasKeys,
+    supportsUsers: hasUsers,
+    users,
+  };
+}
+
+// ─── Crypto & Helpers ───
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function sha256Hex(str) {
+  return crypto.createHash('sha256').update(String(str || ''), 'utf8').digest('hex');
+}
+
+function randToken(bytes = 24) {
+  return crypto.randomBytes(bytes).toString('base64url');
+}
+
+function randRoomId() {
+  return 'zg_' + crypto.randomBytes(12).toString('base64url');
+}
+
+function generateUniquePairCode() {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const num = crypto.randomInt(100000, 1000000);
+    const code = String(num);
+    if (!pairCodeIndex.has(code)) return code;
+  }
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+function verifyHostCredentials(body) {
+  const policy = getAuthPolicy();
+  if (!policy.authRequired) {
+    return { ok: true, owner: String(body?.username || 'open').trim() || 'open' };
+  }
+
+  const accessKey = String(body?.accessKey || '').trim();
+  if (policy.supportsKey && accessKey) {
+    for (const k of STATIC_ACCESS_KEYS) {
+      if (safeEqual(accessKey, k)) {
+        return { ok: true, owner: String(body?.username || 'key-user').trim() || 'key-user' };
+      }
+    }
+  }
+
+  const username = String(body?.username || '').trim();
+  const password = String(body?.password || '');
+  if (policy.supportsUsers && username && password) {
+    const expected = policy.users.get(username);
+    if (expected && safeEqual(password, expected)) {
+      return { ok: true, owner: username };
+    }
+  }
+
+  return {
+    ok: false,
+    error: policy.supportsUsers && !policy.supportsKey
+      ? 'Invalid username or password for this Relay server.'
+      : 'Invalid Relay access key or credentials.',
+  };
+}
+
+function getClientIp(req) {
+  if (CONFIG.trustProxy) {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      return xff.split(',')[0].trim();
+    }
+    const xri = req.headers['x-real-ip'];
+    if (typeof xri === 'string' && xri.trim()) return xri.trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function getBaseUrl(req) {
+  if (CONFIG.publicUrl) return CONFIG.publicUrl;
+  const protoHeader = CONFIG.trustProxy ? String(req.headers['x-forwarded-proto'] || '') : '';
+  const proto = (protoHeader.split(',')[0].trim() || (req.socket?.encrypted ? 'https' : 'http'));
+  const hostHeader = CONFIG.trustProxy
+    ? String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    : String(req.headers.host || '');
+  const host = hostHeader.split(',')[0].trim() || `127.0.0.1:${CONFIG.port}`;
+  return `${proto}://${host}`;
+}
+
+function getBearerToken(req, urlObj) {
+  const auth = String(req.headers.authorization || '');
+  if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
+  return String(urlObj.searchParams.get('token') || '').trim();
+}
+
+// ─── Rate Limiter ───
+const rateBuckets = new Map(); // key -> { count, resetAt }
+function checkRateLimit(bucketKey, maxHits, windowMs) {
+  const now = Date.now();
+  let b = rateBuckets.get(bucketKey);
+  if (!b || now >= b.resetAt) {
+    b = { count: 0, resetAt: now + windowMs };
+    rateBuckets.set(bucketKey, b);
+  }
+  b.count += 1;
+  return b.count <= maxHits;
+}
+
+// ─── HTTP Helpers ───
+function setSecurityHeaders(res, isHtml = false) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  if (isHtml) {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self';"
+    );
+  }
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  setSecurityHeaders(res, false);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    req.on('data', (chunk) => {
+      if (done) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        done = true;
+        const err = new Error('Payload too large');
+        err.statusCode = 413;
+        reject(err);
+        try { req.destroy(); } catch (_) {}
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (_) {
+        const err = new Error('Invalid JSON payload');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+    req.on('error', (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    });
+  });
+}
+
+function writeSse(res, eventName, dataObj) {
+  if (!res || res.writableEnded || res.destroyed) return false;
+  try {
+    const payload = typeof dataObj === 'string' ? dataObj : JSON.stringify(dataObj);
+    res.write(`event: ${eventName}\ndata: ${payload}\n\n`);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// ─── Room State Store (Strictly In-Memory) ───
+/** @type {Map<string, any>} */
+const rooms = new Map();
+/** @type {Map<string, string>} pairCode -> roomId */
+const pairCodeIndex = new Map();
+
+function setRoomPairCode(room) {
+  if (room.pairCode && pairCodeIndex.get(room.pairCode) === room.roomId) {
+    pairCodeIndex.delete(room.pairCode);
+  }
+  const code = generateUniquePairCode();
+  room.pairCode = code;
+  room.pairCodeExpiresAt = Date.now() + CONFIG.pairCodeTtlMs;
+  pairCodeIndex.set(code, room.roomId);
+  return code;
+}
+
+function serializeClients(room) {
+  const list = [];
+  for (const c of room.clients.values()) {
+    list.push({
+      clientId: c.clientId,
+      label: c.label,
+      online: Boolean(c.res && !c.res.writableEnded),
+      connectedAt: c.connectedAt,
+      lastSeenAt: c.lastSeenAt,
+    });
+  }
+  return list;
+}
+
+function notifyHostClientsChanged(room) {
+  if (room.hostRes) {
+    writeSse(room.hostRes, 'clientsChanged', {
+      clients: serializeClients(room),
+      onlineCount: [...room.clients.values()].filter((c) => c.res && !c.res.writableEnded).length,
+    });
+  }
+}
+
+function destroyRoom(roomId, reason = 'host_stopped') {
+  const room = rooms.get(roomId);
+  if (!room) return;
+  if (room.graceTimer) {
+    clearTimeout(room.graceTimer);
+    room.graceTimer = null;
+  }
+  if (room.pairCode && pairCodeIndex.get(room.pairCode) === roomId) {
+    pairCodeIndex.delete(room.pairCode);
+  }
+  for (const c of room.clients.values()) {
+    if (c.res && !c.res.writableEnded) {
+      writeSse(c.res, 'kicked', { reason });
+      try { c.res.end(); } catch (_) {}
+    }
+  }
+  room.clients.clear();
+  if (room.hostRes && !room.hostRes.writableEnded) {
+    try { room.hostRes.end(); } catch (_) {}
+  }
+  room.hostRes = null;
+  room.eventRing = [];
+  room.latestSnapshot = null;
+  rooms.delete(roomId);
+}
+
+function parseUserAgentLabel(ua) {
+  const s = String(ua || '');
+  if (/iPhone/i.test(s)) return 'iPhone';
+  if (/iPad/i.test(s)) return 'iPad';
+  if (/Android/i.test(s)) {
+    const m = s.match(/Android[^;]*;\s*([^)]+)\)/i);
+    if (m && m[1]) return m[1].replace(/\s*Build\/.*$/i, '').trim().slice(0, 32) || 'Android';
+    return 'Android';
+  }
+  if (/Windows/i.test(s)) return 'Windows Browser';
+  if (/Macintosh|Mac OS/i.test(s)) return 'Mac Browser';
+  if (/Linux/i.test(s)) return 'Linux Browser';
+  return 'Mobile Browser';
+}
+
+// ─── Static File Serving for Mobile PWA ───
+const STATIC_FILES = new Map([
+  ['/', { file: 'index.html', mime: 'text/html; charset=utf-8', isHtml: true }],
+  ['/index.html', { file: 'index.html', mime: 'text/html; charset=utf-8', isHtml: true }],
+  ['/app.css', { file: 'app.css', mime: 'text/css; charset=utf-8', isHtml: false }],
+  ['/app.js', { file: 'app.js', mime: 'application/javascript; charset=utf-8', isHtml: false }],
+  ['/manifest.json', { file: 'manifest.json', mime: 'application/manifest+json; charset=utf-8', isHtml: false }],
+  ['/icon.svg', { file: 'icon.svg', mime: 'image/svg+xml; charset=utf-8', isHtml: false }],
+]);
+
+function serveStatic(res, pathname) {
+  const entry = STATIC_FILES.get(pathname);
+  if (!entry) return false;
+  const fullPath = path.join(MOBILE_DIR, entry.file);
+  if (!fs.existsSync(fullPath)) {
+    sendJson(res, 404, { ok: false, error: 'Mobile asset missing' });
+    return true;
+  }
+  const buf = fs.readFileSync(fullPath);
+  setSecurityHeaders(res, entry.isHtml);
+  res.writeHead(200, {
+    'Content-Type': entry.mime,
+    'Cache-Control': entry.isHtml ? 'no-cache' : 'public, max-age=300',
+    'Content-Length': buf.length,
+  });
+  res.end(buf);
+  return true;
+}
+
+// ─── Request Handler ───
+async function handleRequest(req, res) {
+  const urlObj = new URL(req.url || '/', 'http://localhost');
+  const pathname = urlObj.pathname;
+  const method = (req.method || 'GET').toUpperCase();
+  const ip = getClientIp(req);
+
+  try {
+    // 1. Mobile PWA static assets
+    if (method === 'GET' && STATIC_FILES.has(pathname)) {
+      serveStatic(res, pathname);
+      return;
+    }
+
+    // 2. Health check
+    if (method === 'GET' && pathname === '/api/health') {
+      const policy = getAuthPolicy();
+      sendJson(res, 200, {
+        ok: true,
+        service: 'zerog-remote-relay',
+        version: RELAY_VERSION,
+        authRequired: policy.authRequired,
+        supportsKey: policy.supportsKey,
+        supportsUsers: policy.supportsUsers,
+        roomsCount: rooms.size,
+        uptimeSec: Math.floor(process.uptime()),
+      });
+      return;
+    }
+
+    // 3. Host Register (VS Code -> Relay)
+    if (method === 'POST' && pathname === '/api/host/register') {
+      if (!checkRateLimit(`reg:${ip}`, 40, 5 * 60 * 1000)) {
+        sendJson(res, 429, { ok: false, error: 'Too many registration attempts. Try again shortly.' });
+        return;
+      }
+      const body = await readJsonBody(req, 64 * 1024);
+      const authRes = verifyHostCredentials(body);
+      if (!authRes.ok) {
+        sendJson(res, 401, { ok: false, error: authRes.error });
+        return;
+      }
+
+      const deviceName = String(body.deviceName || 'ZeroG Desktop').trim().slice(0, 80) || 'ZeroG Desktop';
+      const workspaceName = String(body.workspaceName || '').trim().slice(0, 100);
+      const readOnly = Boolean(body.readOnly);
+      const hostSecret = String(body.hostSecret || '').trim();
+      const hostSecretHash = hostSecret ? sha256Hex(hostSecret) : '';
+      const preferredRoomId = String(body.preferredRoomId || '').trim();
+      const validPreferred = /^zg_[A-Za-z0-9_-]{8,48}$/.test(preferredRoomId) ? preferredRoomId : '';
+
+      let room = null;
+      if (validPreferred && rooms.has(validPreferred)) {
+        const existing = rooms.get(validPreferred);
+        // Only allow re-attaching if same owner AND matching hostSecretHash
+        if (existing.owner === authRes.owner && hostSecretHash && safeEqual(existing.hostSecretHash, hostSecretHash)) {
+          room = existing;
+          if (room.graceTimer) {
+            clearTimeout(room.graceTimer);
+            room.graceTimer = null;
+          }
+          room.deviceName = deviceName;
+          room.workspaceName = workspaceName;
+          room.readOnly = readOnly;
+          room.hostConnectedAt = Date.now();
+          room.hostDisconnectedAt = 0;
+          if (!room.pairCode || Date.now() >= room.pairCodeExpiresAt) {
+            setRoomPairCode(room);
+          }
+        }
+      }
+
+      if (!room) {
+        if (rooms.size >= CONFIG.maxRooms) {
+          sendJson(res, 503, { ok: false, error: 'Relay room capacity reached.' });
+          return;
+        }
+        const roomId = validPreferred && !rooms.has(validPreferred) ? validPreferred : randRoomId();
+        room = {
+          roomId,
+          owner: authRes.owner,
+          hostSecretHash: hostSecretHash || sha256Hex(randToken(24)),
+          hostToken: randToken(32),
+          pairToken: randToken(24),
+          pairCode: '',
+          pairCodeExpiresAt: 0,
+          deviceName,
+          workspaceName,
+          readOnly,
+          createdAt: Date.now(),
+          hostConnectedAt: Date.now(),
+          hostDisconnectedAt: 0,
+          hostRes: null,
+          graceTimer: null,
+          clients: new Map(),
+          seq: 0,
+          eventRing: [],
+          latestSnapshot: null,
+        };
+        setRoomPairCode(room);
+        rooms.set(roomId, room);
+      }
+
+      const baseUrl = getBaseUrl(req);
+      const mobileUrl = `${baseUrl}/?r=${encodeURIComponent(room.roomId)}&t=${encodeURIComponent(room.pairToken)}`;
+
+      sendJson(res, 200, {
+        ok: true,
+        roomId: room.roomId,
+        hostToken: room.hostToken,
+        pairToken: room.pairToken,
+        pairCode: room.pairCode,
+        pairCodeExpiresAt: room.pairCodeExpiresAt,
+        mobileUrl,
+        baseUrl,
+        clients: serializeClients(room),
+      });
+      return;
+    }
+
+    // 4. Host SSE Event Stream (Relay -> VS Code)
+    if (method === 'GET' && pathname === '/api/host/events') {
+      const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const room = rooms.get(roomId);
+      if (!room || !safeEqual(token, room.hostToken)) {
+        sendJson(res, 401, { ok: false, error: 'Invalid host session' });
+        return;
+      }
+
+      if (room.graceTimer) {
+        clearTimeout(room.graceTimer);
+        room.graceTimer = null;
+      }
+      if (room.hostRes && !room.hostRes.writableEnded) {
+        try { room.hostRes.end(); } catch (_) {}
+      }
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+
+      room.hostRes = res;
+      room.hostConnectedAt = Date.now();
+      room.hostDisconnectedAt = 0;
+
+      writeSse(res, 'connected', {
+        roomId: room.roomId,
+        clients: serializeClients(room),
+      });
+
+      // Notify connected phones that desktop host is online
+      for (const c of room.clients.values()) {
+        if (c.res) writeSse(c.res, 'hostStatus', { online: true, readOnly: room.readOnly, deviceName: room.deviceName });
+      }
+
+      req.on('close', () => {
+        if (room.hostRes !== res) return;
+        room.hostRes = null;
+        room.hostDisconnectedAt = Date.now();
+        for (const c of room.clients.values()) {
+          if (c.res) writeSse(c.res, 'hostStatus', { online: false, readOnly: room.readOnly, deviceName: room.deviceName });
+        }
+        if (room.graceTimer) clearTimeout(room.graceTimer);
+        room.graceTimer = setTimeout(() => {
+          if (!room.hostRes) {
+            destroyRoom(room.roomId, 'host_timeout');
+          }
+        }, CONFIG.roomGraceMs);
+      });
+      return;
+    }
+
+    // 5. Host Push Events / Snapshot (VS Code -> Relay -> Phones)
+    if (method === 'POST' && pathname === '/api/host/push') {
+      const body = await readJsonBody(req, 8 * 1024 * 1024);
+      const roomId = String(body.roomId || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const room = rooms.get(roomId);
+      if (!room || !safeEqual(token, room.hostToken)) {
+        sendJson(res, 401, { ok: false, error: 'Invalid host session' });
+        return;
+      }
+
+      if (typeof body.readOnly === 'boolean' && body.readOnly !== room.readOnly) {
+        room.readOnly = body.readOnly;
+        for (const c of room.clients.values()) {
+          if (c.res) writeSse(c.res, 'hostStatus', { online: Boolean(room.hostRes), readOnly: room.readOnly, deviceName: room.deviceName });
+        }
+      }
+      if (typeof body.deviceName === 'string' && body.deviceName.trim()) {
+        room.deviceName = body.deviceName.trim().slice(0, 80);
+      }
+
+      const targetClientId = String(body.targetClientId || '').trim();
+
+      if (body.snapshot && typeof body.snapshot === 'object') {
+        room.seq += 1;
+        const wrapped = { seq: room.seq, ts: Date.now(), snapshot: body.snapshot };
+        if (!targetClientId) {
+          room.latestSnapshot = wrapped;
+        }
+        for (const c of room.clients.values()) {
+          if (!c.res) continue;
+          if (targetClientId && c.clientId !== targetClientId) continue;
+          writeSse(c.res, 'snapshot', wrapped);
+        }
+      }
+
+      const events = Array.isArray(body.events) ? body.events : [];
+      if (events.length) {
+        const stamped = [];
+        for (const ev of events) {
+          room.seq += 1;
+          const item = { seq: room.seq, ts: Date.now(), event: ev };
+          stamped.push(item);
+          if (!targetClientId) {
+            room.eventRing.push(item);
+            if (room.eventRing.length > CONFIG.maxEventRing) {
+              room.eventRing.shift();
+            }
+          }
+        }
+        for (const c of room.clients.values()) {
+          if (!c.res) continue;
+          if (targetClientId && c.clientId !== targetClientId) continue;
+          writeSse(c.res, 'events', { items: stamped });
+        }
+      }
+
+      sendJson(res, 200, { ok: true, seq: room.seq });
+      return;
+    }
+
+    // 6. Host Rotate Pair Token / Code
+    if (method === 'POST' && pathname === '/api/host/rotate-token') {
+      const body = await readJsonBody(req, 32 * 1024);
+      const roomId = String(body.roomId || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const room = rooms.get(roomId);
+      if (!room || !safeEqual(token, room.hostToken)) {
+        sendJson(res, 401, { ok: false, error: 'Invalid host session' });
+        return;
+      }
+
+      room.pairToken = randToken(24);
+      setRoomPairCode(room);
+      if (body.kickExisting) {
+        for (const c of room.clients.values()) {
+          if (c.res && !c.res.writableEnded) {
+            writeSse(c.res, 'kicked', { reason: 'token_rotated' });
+            try { c.res.end(); } catch (_) {}
+          }
+        }
+        room.clients.clear();
+        notifyHostClientsChanged(room);
+      }
+
+      const baseUrl = getBaseUrl(req);
+      const mobileUrl = `${baseUrl}/?r=${encodeURIComponent(room.roomId)}&t=${encodeURIComponent(room.pairToken)}`;
+      sendJson(res, 200, {
+        ok: true,
+        pairToken: room.pairToken,
+        pairCode: room.pairCode,
+        pairCodeExpiresAt: room.pairCodeExpiresAt,
+        mobileUrl,
+        clients: serializeClients(room),
+      });
+      return;
+    }
+
+    // 7. Host Kick Clients
+    if (method === 'POST' && pathname === '/api/host/kick') {
+      const body = await readJsonBody(req, 32 * 1024);
+      const roomId = String(body.roomId || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const room = rooms.get(roomId);
+      if (!room || !safeEqual(token, room.hostToken)) {
+        sendJson(res, 401, { ok: false, error: 'Invalid host session' });
+        return;
+      }
+      const targetId = String(body.clientId || '').trim();
+      for (const [cid, c] of room.clients) {
+        if (targetId && cid !== targetId) continue;
+        if (c.res && !c.res.writableEnded) {
+          writeSse(c.res, 'kicked', { reason: 'kicked_by_host' });
+          try { c.res.end(); } catch (_) {}
+        }
+        room.clients.delete(cid);
+      }
+      notifyHostClientsChanged(room);
+      sendJson(res, 200, { ok: true, clients: serializeClients(room) });
+      return;
+    }
+
+    // 8. Host Unregister
+    if (method === 'POST' && pathname === '/api/host/unregister') {
+      const body = await readJsonBody(req, 32 * 1024);
+      const roomId = String(body.roomId || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const room = rooms.get(roomId);
+      if (!room || !safeEqual(token, room.hostToken)) {
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      destroyRoom(roomId, 'host_stopped');
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // 9. Phone Client Auth (QR pairToken OR 6-digit pairCode OR existing clientToken)
+    if (method === 'POST' && pathname === '/api/client/auth') {
+      if (!checkRateLimit(`cauth:${ip}`, 18, 5 * 60 * 1000)) {
+        sendJson(res, 429, { ok: false, error: 'Too many pairing attempts. Please wait a few minutes.' });
+        return;
+      }
+      const body = await readJsonBody(req, 32 * 1024);
+      const label = String(body.label || '').trim().slice(0, 48) || parseUserAgentLabel(req.headers['user-agent']);
+
+      // Mode A: Resume existing client session token
+      const existingRoomId = String(body.roomId || '').trim();
+      const existingClientToken = String(body.clientToken || '').trim();
+      if (existingRoomId && existingClientToken) {
+        const room = rooms.get(existingRoomId);
+        if (room) {
+          for (const c of room.clients.values()) {
+            if (safeEqual(c.clientToken, existingClientToken)) {
+              c.lastSeenAt = Date.now();
+              sendJson(res, 200, {
+                ok: true,
+                roomId: room.roomId,
+                clientId: c.clientId,
+                clientToken: c.clientToken,
+                deviceName: room.deviceName,
+                workspaceName: room.workspaceName,
+                readOnly: room.readOnly,
+                hostOnline: Boolean(room.hostRes),
+              });
+              return;
+            }
+          }
+        }
+        sendJson(res, 401, { ok: false, error: 'Session expired or desktop disconnected. Please pair again.' });
+        return;
+      }
+
+      // Mode B: Pair via roomId + pairToken (from QR code link)
+      let room = null;
+      const pairToken = String(body.pairToken || '').trim();
+      const rawPairCode = String(body.pairCode || '').replace(/[^0-9]/g, '');
+
+      if (existingRoomId && pairToken) {
+        const candidate = rooms.get(existingRoomId);
+        if (candidate && safeEqual(pairToken, candidate.pairToken)) {
+          room = candidate;
+        }
+      } else if (rawPairCode.length === 6) {
+        // Mode C: Pair via 6-digit code
+        const matchedRoomId = pairCodeIndex.get(rawPairCode);
+        if (matchedRoomId) {
+          const candidate = rooms.get(matchedRoomId);
+          if (candidate && safeEqual(rawPairCode, candidate.pairCode) && Date.now() < candidate.pairCodeExpiresAt) {
+            room = candidate;
+          }
+        }
+      }
+
+      if (!room) {
+        sendJson(res, 401, { ok: false, error: '配对码或链接无效 / 已过期，请在电脑端重新查看或刷新。' });
+        return;
+      }
+
+      const clientId = 'm_' + crypto.randomBytes(6).toString('hex');
+      const clientToken = randToken(24);
+      room.clients.set(clientId, {
+        clientId,
+        clientToken,
+        label,
+        connectedAt: Date.now(),
+        lastSeenAt: Date.now(),
+        res: null,
+      });
+      notifyHostClientsChanged(room);
+
+      sendJson(res, 200, {
+        ok: true,
+        roomId: room.roomId,
+        clientId,
+        clientToken,
+        deviceName: room.deviceName,
+        workspaceName: room.workspaceName,
+        readOnly: room.readOnly,
+        hostOnline: Boolean(room.hostRes),
+      });
+      return;
+    }
+
+    // 10. Phone Client SSE Stream (Relay -> Phone)
+    if (method === 'GET' && pathname === '/api/client/events') {
+      const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const since = Number(urlObj.searchParams.get('since') || 0);
+      const room = rooms.get(roomId);
+      if (!room) {
+        sendJson(res, 401, { ok: false, error: 'Room not found' });
+        return;
+      }
+      let client = null;
+      for (const c of room.clients.values()) {
+        if (safeEqual(c.clientToken, token)) {
+          client = c;
+          break;
+        }
+      }
+      if (!client) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized client' });
+        return;
+      }
+
+      if (client.res && !client.res.writableEnded) {
+        try { client.res.end(); } catch (_) {}
+      }
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+
+      client.res = res;
+      client.lastSeenAt = Date.now();
+      notifyHostClientsChanged(room);
+
+      writeSse(res, 'init', {
+        roomId: room.roomId,
+        clientId: client.clientId,
+        deviceName: room.deviceName,
+        workspaceName: room.workspaceName,
+        readOnly: room.readOnly,
+        hostOnline: Boolean(room.hostRes),
+        seq: room.seq,
+      });
+
+      // Replay missed events if possible, otherwise send latest snapshot & ask host for fresh one
+      const oldestSeq = room.eventRing.length ? room.eventRing[0].seq : room.seq + 1;
+      if (since > 0 && since >= oldestSeq - 1 && since <= room.seq) {
+        const missed = room.eventRing.filter((e) => e.seq > since);
+        if (missed.length) {
+          writeSse(res, 'events', { items: missed });
+        }
+      } else {
+        if (room.latestSnapshot) {
+          writeSse(res, 'snapshot', room.latestSnapshot);
+        }
+        if (room.hostRes) {
+          writeSse(room.hostRes, 'command', {
+            clientId: client.clientId,
+            command: { type: 'requestSnapshot' },
+          });
+        }
+      }
+
+      req.on('close', () => {
+        if (client.res === res) {
+          client.res = null;
+          client.lastSeenAt = Date.now();
+          notifyHostClientsChanged(room);
+        }
+      });
+      return;
+    }
+
+    // 11. Phone Client Command (Phone -> Relay -> VS Code)
+    if (method === 'POST' && pathname === '/api/client/command') {
+      const body = await readJsonBody(req, 8 * 1024 * 1024);
+      const roomId = String(body.roomId || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const room = rooms.get(roomId);
+      if (!room) {
+        sendJson(res, 404, { ok: false, error: 'Room not found or desktop disconnected.' });
+        return;
+      }
+      let client = null;
+      for (const c of room.clients.values()) {
+        if (safeEqual(c.clientToken, token)) {
+          client = c;
+          break;
+        }
+      }
+      if (!client) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized client.' });
+        return;
+      }
+      if (!room.hostRes || room.hostRes.writableEnded) {
+        sendJson(res, 503, { ok: false, error: 'Desktop VS Code is currently offline.' });
+        return;
+      }
+      const command = body.command;
+      if (!command || typeof command !== 'object' || !command.type) {
+        sendJson(res, 400, { ok: false, error: 'Missing command.type' });
+        return;
+      }
+
+      // Enforce read-only guard on Relay side too (double safety alongside Host check)
+      const READ_ONLY_ALLOWED = new Set(['requestSnapshot', 'selectTab', 'listSessions', 'searchFiles']);
+      if (room.readOnly && !READ_ONLY_ALLOWED.has(command.type)) {
+        sendJson(res, 403, { ok: false, error: '当前电脑端设置为「仅查看」模式，不允许远程操作。' });
+        return;
+      }
+
+      client.lastSeenAt = Date.now();
+      writeSse(room.hostRes, 'command', {
+        clientId: client.clientId,
+        clientLabel: client.label,
+        command,
+      });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, error: 'Not found' });
+  } catch (err) {
+    const status = err?.statusCode || 500;
+    if (!res.headersSent) {
+      sendJson(res, status, { ok: false, error: err?.message || 'Internal server error' });
+    } else {
+      try { res.end(); } catch (_) {}
+    }
+  }
+}
+
+// ─── Periodic Heartbeats & Housekeeping ───
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of rateBuckets) {
+    if (now >= b.resetAt) rateBuckets.delete(k);
+  }
+  for (const room of rooms.values()) {
+    if (room.hostRes) writeSse(room.hostRes, 'ping', { ts: now });
+    for (const c of room.clients.values()) {
+      if (c.res) writeSse(c.res, 'ping', { ts: now });
+    }
+    if (room.pairCode && now >= room.pairCodeExpiresAt && pairCodeIndex.get(room.pairCode) === room.roomId) {
+      pairCodeIndex.delete(room.pairCode);
+    }
+  }
+}, 15000).unref();
+
+// ─── Server Startup ───
+function createServer() {
+  if (CONFIG.tlsCert && CONFIG.tlsKey) {
+    return https.createServer(
+      {
+        cert: fs.readFileSync(CONFIG.tlsCert),
+        key: fs.readFileSync(CONFIG.tlsKey),
+      },
+      handleRequest
+    );
+  }
+  return http.createServer(handleRequest);
+}
+
+const server = createServer();
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 70000;
+
+server.listen(CONFIG.port, CONFIG.host, () => {
+  const policy = getAuthPolicy();
+  const proto = CONFIG.tlsCert && CONFIG.tlsKey ? 'https' : 'http';
+  console.log(`[ZeroG Remote Relay v${RELAY_VERSION}] Listening on ${proto}://${CONFIG.host}:${CONFIG.port}`);
+  if (CONFIG.publicUrl) {
+    console.log(`[ZeroG Remote Relay] Public URL: ${CONFIG.publicUrl}`);
+  }
+  if (policy.authRequired) {
+    const modes = [];
+    if (policy.supportsKey) modes.push(`accessKey(${STATIC_ACCESS_KEYS.size})`);
+    if (policy.supportsUsers) modes.push(`users(${policy.users.size})`);
+    console.log(`[ZeroG Remote Relay] Host Auth: ENABLED [${modes.join(' + ')}]`);
+  } else {
+    console.log('[ZeroG Remote Relay] Host Auth: OPEN (set ZEROG_RELAY_KEY or ZEROG_RELAY_USERS / users.json for production!)');
+  }
+});
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    for (const roomId of [...rooms.keys()]) {
+      destroyRoom(roomId, 'relay_shutdown');
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  });
+}
