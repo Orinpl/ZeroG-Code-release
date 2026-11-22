@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.11
+- **In-Plugin Antigravity (`agy`) Account Sign-In, Account Switching & Subtle Unauthenticated Hint (`src/acpClient.js`, `src/chatPanel.js`, `extension.js`, `package.json`, `media/chat.js`, `media/chat.css`)**:
+  - Added documented ACP authentication RPC support (`authenticate` / `auth/login` and `logout` / `auth/logout`) and centralized auth state tracking across all open tabs (`ChatPanelManager`).
+  - Added an unobtrusive compact auth hint pill (`#authHintBar`) directly above the composer when `agy` is detected as unauthenticated or missing, offering one-click browser OAuth sign-in, quick access to more login options (`▾`), live re-check (`↻`), and cancelable in-flight progress.
+  - Added `/login` (with `/login business` and `/login terminal`), `/switch` (official `logout` + browser OAuth re-authentication with automatic quota cache clear, ACP restart, and tab reconnection), `/account` (floating account popover), and `/logout` slash commands, plus a quick account switch button in `/usage` and VS Code Command Palette commands (`agyTabs.switchAccount`, `agyTabs.logout`).
+  - Preserved WebBrain history when opening saved web conversations while CLI is unauthenticated, and automatically re-detected auth state when an `agy acp --login` integrated terminal closes.
+
 ## 0.7.10
 - **Accurate Web Context Budgeting & Proactive Rollover Fixes (`web-bridge/server.mjs`, `harness/taskState.mjs`, `src/webBrainClient.js`)**:
   - Fixed `charsDelta` in `runReActToolStep` (captured `currentStepText.length` before clearing it), accounted every turn's prompt & final reply (`turnDelta: 1` + `charsDelta`), and exposed `update_plan` in `buildSystemToolProtocol` while auto-backfilling `taskState.goal` from the first clean prompt.

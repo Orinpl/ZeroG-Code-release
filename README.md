@@ -12,21 +12,22 @@
 
 ---
 
-## 最新版本（`v0.7.10`）
+## 最新版本（`v0.7.11`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.10.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.10` |
+| `dist/zerog-code-0.7.11.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.11` |
 | `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.7.0` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排模块、MCP 服务及解压版 Chrome 拓展 | `2.7.0` |
-| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.10` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.10` |
+| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.11` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.11` |
 
 ---
 
 ## 核心特性
 
 - **多标签并行工作区**：右侧编辑器分组独立并行多会话，标签标题自动跟随主题，窗口重载后完整恢复。
+- **插件内账号登录与一键切换（`/login`、`/switch`、`/account`、`/logout`）**：基于 `agy acp` 官方认证协议，检测到 `agy` 未登录时在对话框上方展示轻提示登录胶囊，支持一键浏览器 OAuth 登录/切号（自动清空旧额度缓存、重连全部标签页并刷新 `/usage`），并提供企业号与终端登录回退。
 - **CLI + Gemini Web 双通道协同（`/web`、`/cli`、`/sync`、`/pull`）**：单标签内无缝切换本地 `agy` CLI 与浏览器端 `gemini.google.com`（`4 Neon`、`4 Carbon`、`4 Hydrogen`），本地零 Token 消耗执行代码读写/检索/命令/MCP 与多并发 `web_subagent`，并支持无 CLI 时的 Web-only 独立模式。
 - **新一代上下文治理与零主模型额度 `/compact`**：实时展示 Web 窗口估算上下文水位，支持默认「懒换窗（`lazy`）」零高配额度消耗压缩、`4 Hydrogen (low)` 后台轻量语义蒸馏（失败自动降级本地确定性压缩）、外部完整历史归档指针（按需 `read_file` 回溯）与自动无损换窗续跑。
 - **模式硬隔离与运行中纠偏**：支持 `Ask` / `Accept edits` / `Plan` / `⚡ Auto` 四态权限控制（`Shift+Tab` 切换）、Ask 模式写操作审批弹窗、运行中 `⚡ Steer` 实时插话纠偏与失败熔断。
