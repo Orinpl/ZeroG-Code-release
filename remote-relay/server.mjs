@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.0.0';
+const RELAY_VERSION = '1.1.0';
 
 // ─── Configuration Loading ───
 function loadJsonIfExists(filePath) {
@@ -48,6 +48,8 @@ const CONFIG = {
   tlsCert: process.env.TLS_CERT || fileConfig.tlsCert || '',
   tlsKey: process.env.TLS_KEY || fileConfig.tlsKey || '',
   usersFile: process.env.ZEROG_USERS_FILE || fileConfig.usersFile || path.join(__dirname, 'users.json'),
+  secretFile: process.env.ZEROG_SECRET_FILE || fileConfig.secretFile || path.join(__dirname, 'relay-secret.key'),
+  accountTokenTtlMs: Number(process.env.ACCOUNT_TOKEN_TTL_MS || fileConfig.accountTokenTtlMs || 30 * 24 * 60 * 60 * 1000),
   pairCodeTtlMs: Number(process.env.PAIR_CODE_TTL_MS || fileConfig.pairCodeTtlMs || 15 * 60 * 1000),
   roomGraceMs: Number(process.env.ROOM_GRACE_MS || fileConfig.roomGraceMs || 90 * 1000),
   maxEventRing: Number(process.env.MAX_EVENT_RING || fileConfig.maxEventRing || 250),
@@ -161,6 +163,85 @@ function safeEqual(a, b) {
 
 function sha256Hex(str) {
   return crypto.createHash('sha256').update(String(str || ''), 'utf8').digest('hex');
+}
+
+function loadOrCreateSessionSecret() {
+  const fromEnv = String(process.env.ZEROG_SESSION_SECRET || fileConfig.sessionSecret || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    if (fs.existsSync(CONFIG.secretFile)) {
+      const existing = fs.readFileSync(CONFIG.secretFile, 'utf8').trim();
+      if (existing.length >= 24) return existing;
+    }
+    const fresh = crypto.randomBytes(32).toString('base64url');
+    fs.writeFileSync(CONFIG.secretFile, fresh + '\n', { mode: 0o600 });
+    return fresh;
+  } catch (err) {
+    console.warn('[relay] Could not persist relay-secret.key, using ephemeral secret:', err.message);
+    return crypto.randomBytes(32).toString('base64url');
+  }
+}
+
+const SESSION_SECRET = loadOrCreateSessionSecret();
+
+function signAccountToken(username, password) {
+  const now = Date.now();
+  const payload = {
+    u: username,
+    iat: now,
+    exp: now + CONFIG.accountTokenTtlMs,
+    ph: sha256Hex(password).slice(0, 16),
+  };
+  const bodyB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(bodyB64).digest('base64url');
+  return { token: `${bodyB64}.${sig}`, expiresAt: payload.exp };
+}
+
+function verifyAccountToken(token) {
+  const raw = String(token || '').trim();
+  const dot = raw.indexOf('.');
+  if (dot <= 0) return { ok: false, error: 'Invalid account token' };
+  const bodyB64 = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(bodyB64).digest('base64url');
+  if (!safeEqual(sig, expectedSig)) return { ok: false, error: 'Account token signature mismatch' };
+
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8'));
+  } catch (_) {
+    return { ok: false, error: 'Malformed account token' };
+  }
+  if (!payload || !payload.u || !payload.exp || Date.now() >= payload.exp) {
+    return { ok: false, error: 'Account session expired, please sign in again.' };
+  }
+  const users = getUsersMap();
+  const currentPass = users.get(payload.u);
+  if (!currentPass) {
+    return { ok: false, error: 'Account no longer exists or is disabled.' };
+  }
+  if (!safeEqual(payload.ph || '', sha256Hex(currentPass).slice(0, 16))) {
+    return { ok: false, error: 'Password was changed; please sign in again.' };
+  }
+  return { ok: true, username: payload.u, expiresAt: payload.exp };
+}
+
+function listRoomsForOwner(username) {
+  const out = [];
+  for (const r of rooms.values()) {
+    if (r.owner !== username) continue;
+    out.push({
+      roomId: r.roomId,
+      deviceName: r.deviceName,
+      workspaceName: r.workspaceName,
+      readOnly: r.readOnly,
+      hostOnline: Boolean(r.hostRes && !r.hostRes.writableEnded),
+      hostConnectedAt: r.hostConnectedAt || 0,
+      createdAt: r.createdAt || 0,
+    });
+  }
+  out.sort((a, b) => Number(b.hostOnline) - Number(a.hostOnline) || b.hostConnectedAt - a.hostConnectedAt);
+  return out;
 }
 
 function randToken(bytes = 24) {
@@ -752,7 +833,125 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 9. Phone Client Auth (QR pairToken OR 6-digit pairCode OR existing clientToken)
+    // 9. Phone Client Account Login (Fixed Username + Password — survives Relay & PC restarts!)
+    if (method === 'POST' && pathname === '/api/client/account-login') {
+      if (!checkRateLimit(`acct:${ip}`, 15, 5 * 60 * 1000)) {
+        sendJson(res, 429, { ok: false, error: '登录尝试次数过多，请几分钟后再试。' });
+        return;
+      }
+      const body = await readJsonBody(req, 32 * 1024);
+      const username = String(body.username || '').trim();
+      const password = String(body.password || '');
+      const policy = getAuthPolicy();
+      if (!policy.supportsUsers) {
+        sendJson(res, 400, { ok: false, error: '当前中继服务器尚未配置 users.json 多用户账号，请使用扫码/配对码登录，或在服务器配置 users.json。' });
+        return;
+      }
+      const expected = username ? policy.users.get(username) : '';
+      if (!username || !password || !expected || !safeEqual(password, expected)) {
+        sendJson(res, 401, { ok: false, error: '账号或密码错误。' });
+        return;
+      }
+      const signed = signAccountToken(username, expected);
+      sendJson(res, 200, {
+        ok: true,
+        username,
+        accountToken: signed.token,
+        expiresAt: signed.expiresAt,
+        rooms: listRoomsForOwner(username),
+      });
+      return;
+    }
+
+    // 9b. Phone Account Rooms List (Bearer accountToken)
+    if (method === 'GET' && pathname === '/api/client/account-rooms') {
+      const token = getBearerToken(req, urlObj);
+      const verified = verifyAccountToken(token);
+      if (!verified.ok) {
+        sendJson(res, 401, { ok: false, error: verified.error });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        username: verified.username,
+        expiresAt: verified.expiresAt,
+        rooms: listRoomsForOwner(verified.username),
+      });
+      return;
+    }
+
+    // 9c. Phone Account Attach to Room (Bearer accountToken -> issues live clientToken for that room)
+    if (method === 'POST' && pathname === '/api/client/attach-room') {
+      const token = getBearerToken(req, urlObj);
+      const verified = verifyAccountToken(token);
+      if (!verified.ok) {
+        sendJson(res, 401, { ok: false, error: verified.error });
+        return;
+      }
+      const body = await readJsonBody(req, 32 * 1024);
+      const label = String(body.label || '').trim().slice(0, 48) || parseUserAgentLabel(req.headers['user-agent']);
+      const requestedRoomId = String(body.roomId || '').trim();
+      const owned = listRoomsForOwner(verified.username);
+
+      let room = null;
+      if (requestedRoomId) {
+        const candidate = rooms.get(requestedRoomId);
+        if (candidate && candidate.owner === verified.username) {
+          room = candidate;
+        }
+      }
+      if (!room && owned.length > 0) {
+        room = rooms.get(owned[0].roomId) || null;
+      }
+
+      if (!room) {
+        sendJson(res, 200, {
+          ok: true,
+          waitingForHost: true,
+          username: verified.username,
+          rooms: [],
+        });
+        return;
+      }
+
+      // Reuse existing client record if phone passes previous clientId owned by this account
+      const prevClientId = String(body.prevClientId || '').trim();
+      let client = prevClientId ? room.clients.get(prevClientId) : null;
+      if (!client || client.accountUser !== verified.username) {
+        const clientId = 'm_' + crypto.randomBytes(6).toString('hex');
+        const clientToken = randToken(24);
+        client = {
+          clientId,
+          clientToken,
+          accountUser: verified.username,
+          label: `${label} (${verified.username})`,
+          connectedAt: Date.now(),
+          lastSeenAt: Date.now(),
+          res: null,
+        };
+        room.clients.set(clientId, client);
+      } else {
+        client.lastSeenAt = Date.now();
+      }
+      notifyHostClientsChanged(room);
+
+      sendJson(res, 200, {
+        ok: true,
+        waitingForHost: false,
+        username: verified.username,
+        roomId: room.roomId,
+        clientId: client.clientId,
+        clientToken: client.clientToken,
+        deviceName: room.deviceName,
+        workspaceName: room.workspaceName,
+        readOnly: room.readOnly,
+        hostOnline: Boolean(room.hostRes && !room.hostRes.writableEnded),
+        rooms: owned,
+      });
+      return;
+    }
+
+    // 10. Phone Client Auth (QR pairToken OR 6-digit pairCode OR existing clientToken)
     if (method === 'POST' && pathname === '/api/client/auth') {
       if (!checkRateLimit(`cauth:${ip}`, 18, 5 * 60 * 1000)) {
         sendJson(res, 429, { ok: false, error: 'Too many pairing attempts. Please wait a few minutes.' });

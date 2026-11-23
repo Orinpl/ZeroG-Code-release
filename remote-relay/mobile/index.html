@@ -25,45 +25,86 @@
 
       <div id="pairAutoStatus" class="pair-status hidden"></div>
 
-      <form id="pairCodeForm" class="pair-form" autocomplete="off">
-        <label class="field-label" for="pairCodeInput">6 位配对码（在 VS Code Remote 面板查看）</label>
-        <input
-          id="pairCodeInput"
-          class="code-input"
-          type="text"
-          inputmode="numeric"
-          maxlength="7"
-          placeholder="000 000"
-          autocomplete="one-time-code"
-        />
-        <label class="field-label" for="deviceLabelInput">本机备注名（可选）</label>
-        <input
-          id="deviceLabelInput"
-          class="text-input"
-          type="text"
-          maxlength="36"
-          placeholder="例如：我的 iPhone"
-        />
-        <button id="pairSubmitBtn" type="submit" class="primary-btn">连接电脑</button>
-      </form>
+      <!-- Dual-Mode Switcher: Account Login vs QR / Pair Code -->
+      <div class="auth-tabs" role="tablist">
+        <button id="tabAccountBtn" class="auth-tab active" type="button" role="tab">账号密码登录</button>
+        <button id="tabPairBtn" class="auth-tab" type="button" role="tab">扫码 / 配对码</button>
+      </div>
 
-      <div class="pair-divider"><span>或者粘贴配对链接</span></div>
+      <!-- Mode 1: Fixed Account + Password Login (survives VPS & PC restarts) -->
+      <div id="accountLoginPane">
+        <form id="accountLoginForm" class="pair-form" autocomplete="on">
+          <label class="field-label" for="accountUserInput">用户名（与电脑端 VS Code 账号一致）</label>
+          <input
+            id="accountUserInput"
+            class="text-input"
+            type="text"
+            autocomplete="username"
+            placeholder="输入你的 VPS 账号用户名"
+          />
+          <label class="field-label" for="accountPassInput">密码</label>
+          <input
+            id="accountPassInput"
+            class="text-input"
+            type="password"
+            autocomplete="current-password"
+            placeholder="输入密码"
+          />
+          <label class="field-label" for="accountDeviceLabelInput">本机备注名（可选）</label>
+          <input
+            id="accountDeviceLabelInput"
+            class="text-input"
+            type="text"
+            maxlength="36"
+            placeholder="例如：我的小米手机"
+          />
+          <button id="accountSubmitBtn" type="submit" class="primary-btn">登录并自动连接电脑</button>
+        </form>
+        <p class="pair-tip">账号登录持久保存：服务器或电脑重启后自动重连，无需重新扫码。</p>
+      </div>
 
-      <form id="pairLinkForm" class="pair-link-form" autocomplete="off">
-        <input
-          id="pairLinkInput"
-          class="text-input"
-          type="url"
-          placeholder="https://.../?r=zg_...&t=..."
-        />
-        <button type="submit" class="secondary-btn">链接登录</button>
-      </form>
+      <!-- Mode 2: QR Link / 6-Digit Pair Code -->
+      <div id="pairCodePane" class="hidden">
+        <form id="pairCodeForm" class="pair-form" autocomplete="off">
+          <label class="field-label" for="pairCodeInput">6 位配对码（在 VS Code Remote 面板查看）</label>
+          <input
+            id="pairCodeInput"
+            class="code-input"
+            type="text"
+            inputmode="numeric"
+            maxlength="7"
+            placeholder="000 000"
+            autocomplete="one-time-code"
+          />
+          <label class="field-label" for="deviceLabelInput">本机备注名（可选）</label>
+          <input
+            id="deviceLabelInput"
+            class="text-input"
+            type="text"
+            maxlength="36"
+            placeholder="例如：我的 iPhone"
+          />
+          <button id="pairSubmitBtn" type="submit" class="primary-btn">配对连接</button>
+        </form>
+
+        <div class="pair-divider"><span>或者粘贴配对链接</span></div>
+
+        <form id="pairLinkForm" class="pair-link-form" autocomplete="off">
+          <input
+            id="pairLinkInput"
+            class="text-input"
+            type="url"
+            placeholder="https://.../?r=zg_...&t=..."
+          />
+          <button type="submit" class="secondary-btn">链接登录</button>
+        </form>
+        <p class="pair-tip">提示：直接用手机相机扫描 VS Code 里的二维码也可一键免输配对。</p>
+      </div>
 
       <div id="pairError" class="pair-error hidden"></div>
       <div id="nativeServerBar" class="hidden" style="margin-top:12px;text-align:center">
         <button id="nativeServerBtn" type="button" class="secondary-btn" style="width:100%">⚙ 切换中继服务器</button>
       </div>
-      <p class="pair-tip">提示：直接用手机相机扫描 VS Code 里的二维码可一键免输配对。</p>
     </div>
   </section>
 

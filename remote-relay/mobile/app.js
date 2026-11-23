@@ -1,9 +1,19 @@
 (function () {
   const STORAGE_KEY = 'zerog_remote_session_v1';
+  const ACCOUNT_STORAGE_KEY = 'zerog_remote_account_v1';
 
   // ─── DOM Elements ───
   const pairView = document.getElementById('pairView');
   const pairAutoStatus = document.getElementById('pairAutoStatus');
+  const tabAccountBtn = document.getElementById('tabAccountBtn');
+  const tabPairBtn = document.getElementById('tabPairBtn');
+  const accountLoginPane = document.getElementById('accountLoginPane');
+  const pairCodePane = document.getElementById('pairCodePane');
+  const accountLoginForm = document.getElementById('accountLoginForm');
+  const accountUserInput = document.getElementById('accountUserInput');
+  const accountPassInput = document.getElementById('accountPassInput');
+  const accountDeviceLabelInput = document.getElementById('accountDeviceLabelInput');
+  const accountSubmitBtn = document.getElementById('accountSubmitBtn');
   const pairCodeForm = document.getElementById('pairCodeForm');
   const pairCodeInput = document.getElementById('pairCodeInput');
   const deviceLabelInput = document.getElementById('deviceLabelInput');
@@ -61,6 +71,10 @@
 
   // ─── State ───
   let session = null; // { roomId, clientId, clientToken, deviceName, workspaceName, readOnly }
+  let account = null; // { username, accountToken, label, preferredRoomId }
+  let accountRooms = [];
+  let waitingForAccountHost = false;
+  let accountPollTimer = null;
   let eventSource = null;
   let lastSeq = 0;
   let hostOnline = false;
@@ -248,7 +262,47 @@
     return out.join('');
   }
 
+  function saveAccount(a) {
+    account = a;
+    try {
+      if (a) localStorage.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(a));
+      else localStorage.removeItem(ACCOUNT_STORAGE_KEY);
+    } catch (_) {}
+  }
+
+  function loadStoredAccount() {
+    try {
+      const raw = localStorage.getItem(ACCOUNT_STORAGE_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (obj && obj.username && obj.accountToken) return obj;
+    } catch (_) {}
+    return null;
+  }
+
+  function setLoginTab(mode) {
+    const isAcct = mode === 'account';
+    tabAccountBtn?.classList.toggle('active', isAcct);
+    tabPairBtn?.classList.toggle('active', !isAcct);
+    accountLoginPane?.classList.toggle('hidden', !isAcct);
+    pairCodePane?.classList.toggle('hidden', isAcct);
+    showPairError('');
+  }
+
   // ─── API Calls ───
+  async function apiGet(url, token) {
+    const headers = { Accept: 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(url, { method: 'GET', headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
   async function apiPost(url, body, token) {
     const headers = { 'Content-Type': 'application/json' };
     if (token) headers.Authorization = `Bearer ${token}`;
@@ -259,7 +313,9 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
@@ -273,17 +329,140 @@
         session.clientToken
       );
     } catch (err) {
+      if (err.status === 401 && account) {
+        triggerAccountReattach();
+        return;
+      }
       showToast(`操作失败: ${err.message}`, 3400);
     }
   }
 
-  // ─── Pairing & Auth Flow ───
+  // ─── Pairing & Account Dual-Mode Auth Flow ───
+  function stopAccountPoll() {
+    if (accountPollTimer) {
+      clearTimeout(accountPollTimer);
+      accountPollTimer = null;
+    }
+  }
+
+  function scheduleAccountPoll(delayMs = 3000) {
+    stopAccountPoll();
+    if (!account) return;
+    accountPollTimer = setTimeout(() => {
+      accountPollTimer = null;
+      if (account && (!session || waitingForAccountHost || !sseConnected)) {
+        attachAccountRoom(account.preferredRoomId || '', true);
+      }
+    }, delayMs);
+  }
+
+  async function performAccountLogin(username, password, label) {
+    showPairError('');
+    if (accountSubmitBtn) accountSubmitBtn.disabled = true;
+    try {
+      const res = await apiPost('/api/client/account-login', { username, password, label: label || undefined });
+      saveAccount({
+        username: res.username,
+        accountToken: res.accountToken,
+        label: label || '',
+        preferredRoomId: '',
+      });
+      accountRooms = Array.isArray(res.rooms) ? res.rooms : [];
+      const ok = await attachAccountRoom('', false);
+      return ok;
+    } catch (err) {
+      showPairError(err.message || '账号登录失败');
+      return false;
+    } finally {
+      if (accountSubmitBtn) accountSubmitBtn.disabled = false;
+    }
+  }
+
+  async function attachAccountRoom(targetRoomId = '', silent = false) {
+    if (!account) return false;
+    try {
+      const res = await apiPost(
+        '/api/client/attach-room',
+        {
+          roomId: targetRoomId || undefined,
+          label: account.label || undefined,
+          prevClientId: session?.clientId || undefined,
+        },
+        account.accountToken
+      );
+      accountRooms = Array.isArray(res.rooms) ? res.rooms : [];
+      if (res.waitingForHost) {
+        waitingForAccountHost = true;
+        hostOnline = false;
+        sseConnected = false;
+        disconnectSse();
+        saveSession(null);
+        tabs = [];
+        selectedTabId = '';
+        tabDataMap.clear();
+        pairView.classList.add('hidden');
+        appView.classList.remove('hidden');
+        updateConnectionUI();
+        renderCurrentTab();
+        scheduleAccountPoll(3000);
+        return true;
+      }
+
+      waitingForAccountHost = false;
+      stopAccountPoll();
+      lastSeq = 0;
+      account.preferredRoomId = res.roomId;
+      saveAccount(account);
+      saveSession({
+        roomId: res.roomId,
+        clientId: res.clientId,
+        clientToken: res.clientToken,
+        deviceName: res.deviceName || 'ZeroG Desktop',
+        workspaceName: res.workspaceName || '',
+        readOnly: Boolean(res.readOnly),
+      });
+      hostOnline = Boolean(res.hostOnline);
+      enterApp();
+      return true;
+    } catch (err) {
+      if (err.status === 401) {
+        saveAccount(null);
+        leaveApp(err.message || '账号登录已失效，请重新输入账号密码登录。', true);
+        return false;
+      }
+      if (!silent) {
+        showPairError(err.message || '连接服务器失败');
+      } else if (account) {
+        waitingForAccountHost = true;
+        sseConnected = false;
+        hostOnline = false;
+        pairView.classList.add('hidden');
+        appView.classList.remove('hidden');
+        updateConnectionUI();
+        scheduleAccountPoll(3500);
+      }
+      return false;
+    }
+  }
+
+  function triggerAccountReattach() {
+    if (!account) return;
+    disconnectSse();
+    waitingForAccountHost = true;
+    hostOnline = false;
+    sseConnected = false;
+    updateConnectionUI();
+    attachAccountRoom(account.preferredRoomId || '', true);
+  }
+
   async function performAuth(payload, silent = false) {
     showPairError('');
     if (!silent) pairSubmitBtn.disabled = true;
     try {
       const label = (deviceLabelInput.value || '').trim();
       const res = await apiPost('/api/client/auth', { ...payload, label: label || undefined });
+      waitingForAccountHost = false;
+      stopAccountPoll();
       saveSession({
         roomId: res.roomId,
         clientId: res.clientId,
@@ -310,9 +489,15 @@
     connectSse();
   }
 
-  function leaveApp(reasonText = '') {
+  function leaveApp(reasonText = '', clearAccountToo = true) {
     disconnectSse();
+    stopAccountPoll();
+    waitingForAccountHost = false;
     saveSession(null);
+    if (clearAccountToo) {
+      saveAccount(null);
+      accountRooms = [];
+    }
     tabs = [];
     selectedTabId = '';
     tabDataMap.clear();
@@ -385,6 +570,12 @@
 
     es.addEventListener('kicked', (ev) => {
       const d = JSON.parse(ev.data || '{}');
+      // If signed in with a persistent account, survive Relay restarts & PC restarts automatically!
+      if (account && (d.reason === 'relay_shutdown' || d.reason === 'host_timeout' || d.reason === 'host_stopped')) {
+        showToast(d.reason === 'relay_shutdown' ? '中继服务器重启中，正在自动重连…' : '电脑端已断开，正在等待重新上线…', 3500);
+        triggerAccountReattach();
+        return;
+      }
       const reasonMap = {
         host_stopped: '电脑端已关闭 Remote 远程控制。',
         token_rotated: '电脑端已重置配对密钥，请重新扫码或输入配对码。',
@@ -392,7 +583,7 @@
         host_timeout: '电脑端离线超时，房间已关闭。',
         relay_shutdown: '中继服务器已重启，请重新连接。',
       };
-      leaveApp(reasonMap[d.reason] || '连接已断开，请重新配对。');
+      leaveApp(reasonMap[d.reason] || '连接已断开，请重新配对。', !account);
     });
 
     es.onerror = () => {
@@ -400,6 +591,14 @@
       updateConnectionUI();
       try { es.close(); } catch (_) {}
       eventSource = null;
+      if (account) {
+        // After a Relay restart the old clientToken is gone; re-attach seamlessly using accountToken!
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
+          if (account) attachAccountRoom(account.preferredRoomId || '', true);
+        }, 2500);
+        return;
+      }
       if (!session) return;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {
@@ -409,11 +608,16 @@
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && session) {
-      if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
-        connectSse();
-      } else {
-        sendCommand({ type: 'requestSnapshot', tabId: selectedTabId || undefined });
+    if (document.visibilityState === 'visible') {
+      if (account && (!session || waitingForAccountHost)) {
+        attachAccountRoom(account.preferredRoomId || '', true);
+      } else if (session) {
+        if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+          if (account) attachAccountRoom(account.preferredRoomId || '', true);
+          else connectSse();
+        } else {
+          sendCommand({ type: 'requestSnapshot', tabId: selectedTabId || undefined });
+        }
       }
     }
   });
@@ -608,13 +812,20 @@
 
   // ─── Rendering ───
   function updateConnectionUI() {
-    if (!session) return;
-    connDot.className = 'conn-dot ' + (sseConnected && hostOnline ? 'online' : sseConnected ? 'reconnecting' : 'offline');
-    offlineBanner.classList.toggle('hidden', sseConnected && hostOnline);
-    offlineBanner.textContent = !sseConnected
-      ? '与中继服务器连接中断，正在自动重连…'
-      : '电脑端 VS Code 暂时离线，等待恢复…';
-    readOnlyBanner.classList.toggle('hidden', !session.readOnly);
+    if (!session && !account) return;
+    const isOnline = sseConnected && hostOnline && !waitingForAccountHost;
+    connDot.className = 'conn-dot ' + (isOnline ? 'online' : (sseConnected || waitingForAccountHost) ? 'reconnecting' : 'offline');
+    offlineBanner.classList.toggle('hidden', isOnline);
+    if (waitingForAccountHost && account) {
+      offlineBanner.textContent = `已登录账号 ${account.username} · 等待电脑端 VS Code 上线（自动重连中…）`;
+    } else if (!sseConnected) {
+      offlineBanner.textContent = account
+        ? '中继连接中断，正在通过固定账号自动重连…'
+        : '与中继服务器连接中断，正在自动重连…';
+    } else {
+      offlineBanner.textContent = '电脑端 VS Code 暂时离线，等待恢复…';
+    }
+    readOnlyBanner.classList.toggle('hidden', !session?.readOnly);
     updateHeader();
     updateComposerControls();
   }
@@ -628,10 +839,15 @@
     } else {
       globalPermBadge.classList.add('hidden');
     }
+    if (waitingForAccountHost && account) {
+      headerTitle.textContent = '等待电脑上线…';
+      headerSub.textContent = `账号：${account.username} · 自动检测中`;
+      return;
+    }
     headerTitle.textContent = cur?.title || (tabs.length ? 'ZeroG Code' : '暂无打开的标签页');
     const dev = session?.deviceName || 'Desktop';
     const tabCountStr = tabs.length ? `${tabs.length} 个标签` : '点击 + 新建';
-    headerSub.textContent = `${dev} · ${tabCountStr}`;
+    headerSub.textContent = (account ? `[${account.username}] ` : '') + `${dev} · ${tabCountStr}`;
   }
 
   function getModelDisplay(t) {
@@ -1141,20 +1357,79 @@
 
   function renderConnSheet() {
     openSheet('conn', 'Remote 连接状态');
+    const loginModeStr = account ? `固定账号 (${account.username})` : '扫码 / 配对码';
+    let roomsHtml = '';
+    if (account) {
+      const list = Array.isArray(accountRooms) ? accountRooms : [];
+      roomsHtml =
+        `<div class="field-label" style="margin-top:8px">账号下已连接的电脑（${list.length}）</div>` +
+        (list.length
+          ? list
+              .map((r) => {
+                const isCur = session && session.roomId === r.roomId;
+                return `
+                  <button type="button" class="list-item ${isCur ? 'active' : ''}" data-attach-room="${escHtml(r.roomId)}">
+                    <div class="list-main">
+                      <div class="list-title">${r.hostOnline ? '🟢 ' : '⚪ '}${escHtml(r.deviceName || r.roomId)}</div>
+                      <div class="list-sub">${escHtml(r.workspaceName || r.roomId)}${r.readOnly ? ' · 仅查看' : ''}</div>
+                    </div>
+                    ${isCur ? '<span style="color:var(--accent)">当前</span>' : ''}
+                  </button>`;
+              })
+              .join('')
+          : `<div style="font-size:12px;color:var(--muted);padding:6px 2px">暂无在线电脑，请在电脑端 VS Code 用账号 <b>${escHtml(account.username)}</b> 开启 Remote。</div>`);
+    }
+
     sheetBody.innerHTML = `
-      <div class="kv-row"><span class="kv-key">电脑设备</span><span class="kv-val">${escHtml(session?.deviceName || '-')}</span></div>
+      <div class="kv-row"><span class="kv-key">登录方式</span><span class="kv-val">${escHtml(loginModeStr)}</span></div>
+      <div class="kv-row"><span class="kv-key">电脑设备</span><span class="kv-val">${escHtml(session?.deviceName || (waitingForAccountHost ? '等待上线…' : '-'))}</span></div>
       <div class="kv-row"><span class="kv-key">工作区</span><span class="kv-val">${escHtml(session?.workspaceName || '-')}</span></div>
       <div class="kv-row"><span class="kv-key">房间 ID</span><span class="kv-val">${escHtml(session?.roomId || '-')}</span></div>
       <div class="kv-row"><span class="kv-key">中继状态</span><span class="kv-val">${sseConnected ? '🟢 已连接' : '🟡 重连中'}</span></div>
       <div class="kv-row"><span class="kv-key">电脑在线</span><span class="kv-val">${hostOnline ? '🟢 在线' : '🔴 离线'}</span></div>
       <div class="kv-row"><span class="kv-key">控制权限</span><span class="kv-val">${session?.readOnly ? '仅查看' : '完整双向操控'}</span></div>
-      <button type="button" class="secondary-btn" style="margin-top:8px" data-conn-refresh>刷新桌面状态快照</button>
+      ${roomsHtml}
+      <button type="button" class="secondary-btn" style="margin-top:8px" data-conn-refresh>${account ? '刷新电脑列表与快照' : '刷新桌面状态快照'}</button>
       ${nativeBridge ? `<button type="button" class="secondary-btn" data-conn-server>⚙ 切换 VPS 中继服务器</button>` : ''}
-      <button type="button" class="danger-btn" data-conn-logout>断开并退出配对</button>
+      <button type="button" class="danger-btn" data-conn-logout>${account ? '退出账号登录' : '断开并退出配对'}</button>
     `;
+
+    if (account) {
+      apiGet('/api/client/account-rooms', account.accountToken)
+        .then((res) => {
+          if (Array.isArray(res.rooms)) {
+            accountRooms = res.rooms;
+            if (activeSheet === 'conn') {
+              // Avoid infinite fetch loop: update rooms list only if count/online changed
+              const curText = JSON.stringify(res.rooms.map((r) => [r.roomId, r.hostOnline]));
+              if (sheetBody.dataset.roomsSig !== curText) {
+                sheetBody.dataset.roomsSig = curText;
+                renderConnSheet();
+              }
+            }
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   // ─── Event Listeners ───
+  if (tabAccountBtn) tabAccountBtn.addEventListener('click', () => setLoginTab('account'));
+  if (tabPairBtn) tabPairBtn.addEventListener('click', () => setLoginTab('pair'));
+
+  if (accountLoginForm) {
+    accountLoginForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const u = (accountUserInput?.value || '').trim();
+      const p = accountPassInput?.value || '';
+      const lbl = (accountDeviceLabelInput?.value || '').trim();
+      if (!u || !p) {
+        showPairError('请输入用户名和密码');
+        return;
+      }
+      performAccountLogin(u, p, lbl);
+    });
+  }
   pairCodeInput.addEventListener('input', () => {
     const digits = pairCodeInput.value.replace(/[^0-9]/g, '').slice(0, 6);
     pairCodeInput.value = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
@@ -1229,7 +1504,7 @@
   sheetBackdrop.addEventListener('click', closeSheet);
 
   sheetBody.addEventListener('click', async (ev) => {
-    const target = ev.target.closest('[data-seg],[data-pick-tab],[data-close-tab],[data-sheet-newtab],[data-reload-history],[data-load-sid],[data-set-model],[data-set-effort],[data-set-mode],[data-conn-refresh],[data-conn-server],[data-conn-logout]');
+    const target = ev.target.closest('[data-seg],[data-pick-tab],[data-close-tab],[data-sheet-newtab],[data-reload-history],[data-load-sid],[data-set-model],[data-set-effort],[data-set-mode],[data-attach-room],[data-conn-refresh],[data-conn-server],[data-conn-logout]');
     if (!target) return;
 
     if (target.hasAttribute('data-seg')) {
@@ -1308,10 +1583,22 @@
       return;
     }
 
+    if (target.hasAttribute('data-attach-room')) {
+      const rid = target.getAttribute('data-attach-room');
+      closeSheet();
+      showToast('正在切换电脑…');
+      await attachAccountRoom(rid, true);
+      return;
+    }
+
     if (target.hasAttribute('data-conn-refresh')) {
       closeSheet();
-      await sendCommand({ type: 'requestSnapshot', tabId: selectedTabId });
-      showToast('已同步最新快照');
+      if (account && (!session || waitingForAccountHost)) {
+        await attachAccountRoom(account.preferredRoomId || '', true);
+      } else {
+        await sendCommand({ type: 'requestSnapshot', tabId: selectedTabId });
+      }
+      showToast('已同步最新状态');
       return;
     }
 
@@ -1322,7 +1609,7 @@
     }
 
     if (target.hasAttribute('data-conn-logout')) {
-      leaveApp();
+      leaveApp('', true);
     }
   });
 
@@ -1452,6 +1739,14 @@
 
   // ─── Boot Sequence ───
   async function boot() {
+    // Detect whether server has multi-user accounts enabled to pick best default tab
+    try {
+      const h = await apiGet('/api/health');
+      setLoginTab(h.supportsUsers ? 'account' : 'pair');
+    } catch (_) {
+      setLoginTab('account');
+    }
+
     const params = new URLSearchParams(window.location.search);
     const qrRoom = params.get('r') || params.get('room');
     const qrToken = params.get('t') || params.get('token');
@@ -1466,6 +1761,18 @@
       return;
     }
 
+    // 1. Prefer persistent Account Login (survives VPS Relay & PC restarts automatically!)
+    const storedAcct = loadStoredAccount();
+    if (storedAcct) {
+      saveAccount(storedAcct);
+      pairAutoStatus.textContent = `正在以账号 ${storedAcct.username} 自动连接电脑…`;
+      pairAutoStatus.classList.remove('hidden');
+      const ok = await attachAccountRoom(storedAcct.preferredRoomId || '', true);
+      if (ok) return;
+      pairAutoStatus.classList.add('hidden');
+    }
+
+    // 2. Fallback to previous QR/pairCode session
     const stored = loadStoredSession();
     if (stored) {
       pairAutoStatus.textContent = `正在恢复连接到 ${stored.deviceName || '电脑'}…`;

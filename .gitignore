@@ -22,5 +22,6 @@ bridge.pid
 .env.*
 remote-relay/config.json
 remote-relay/users.json
+remote-relay/relay-secret.key
 *.keystore
 *.idsig
