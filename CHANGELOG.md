@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.15
+- **Restore User-Sent Images in CLI & Web Conversation History (`src/webHistoryStore.js`, `src/chatPanel.js`, `src/sessionFork.js`, `extension.js`, `media/chat.js`, `media/chat.css`)**:
+  - **CLI History Image Rehydration (`readCliTranscriptUserMedia`, `ChatSessionPanel`)**: restores user-uploaded images from `<agyDataDir>/brain/<sessionId>/.system_generated/logs/transcript.jsonl` (`USER_INPUT.media` → `.user_uploaded/`) when `agy acp session/load` replays historical `user_message_chunk`s without native `image` blocks, with consecutive-user-turn splitting (`user_turn_boundary`), native-image deduping (`sawNativeImage`), and fast `webview.asWebviewUri` loading via `<agyDataDir>` added to `localResourceRoots`.
+  - **Disk-Backed Web Brain Image Storage (`persistWebTurnImages`)**: persists up to 12 Web Brain images per turn (up to 20 MB each) under `<agyDataDir>/web_history/images/<sessionId>/` instead of dropping images over the previous ~1.1 MB inline JSON cap, while preserving full backward compatibility with legacy inline base64 turns.
+  - **Fork Media Preservation (`forkSessionDb`)**: copies `<agyDataDir>/brain/<sourceSessionId>/.user_uploaded/` and `USER_INPUT` media index lines into the forked conversation directory so images survive `/fork` and `/resume` without double-counting Token Traffic Meter totals.
+  - **Click-to-Zoom Image Lightbox (`openImageLightbox`)**: clicking any sent/replayed thumbnail in chat history opens a full-resolution lightbox preview with `Esc`/backdrop dismiss and one-click `在编辑器打开` for on-disk image files.
+  - **Collapsed Failed Tool Calls by Default (`media/chat.js`)**: stopped auto-expanding failed tool cards with error boxes so repeated failed calls stay compact in the timeline (hover shows an error preview; click to expand full error details & arguments).
+
 ## 0.7.14
 - **Local `agy` Token Traffic Meter (`/usage` & `/tokens`, `src/tokenMeter.js`, `src/chatPanel.js`, `media/chat.js`, `media/chat.css`)**:
   - **Incremental Transcript Scanner (`src/tokenMeter.js`)**: parses `<agyDataDir>/brain/*/.system_generated/logs/transcript.jsonl` with per-file `mtimeMs + size` caching and WAL-aware SQLite metadata lookup (`<agyDataDir>/conversation_summaries.db`), safely skipping partial in-flight JSON lines and capturing `CHECKPOINT` usage as `system/checkpoint`.
