@@ -6,6 +6,7 @@ const DEFAULT_MCP_CONFIG_PATH = '~/.gemini/config/mcp_config.json';
 const DEFAULT_WORKSPACE_MCP_PATHS = ['.mcp.json', '.vscode/mcp.json', '.claude/mcp.json'];
 const DEFAULT_SKILL_DIRS = [
   '~/.gemini/config/skills',
+  '~/.agents/skills',
   '~/.claude/skills',
   '.agent/skills',
   '.claude/skills',

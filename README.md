@@ -12,22 +12,24 @@
 
 ---
 
-## 最新版本（`v0.7.12`）
+## 最新版本（`v0.7.14`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.12.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.12` |
+| `dist/zerog-code-0.7.14.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.14` |
 | `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.7.0` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
 | `remote-relay/` | 零依赖自建 VPS 远程中继服务（`server.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.0.0` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排模块、MCP 服务及解压版 Chrome 拓展 | `2.7.0` |
-| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.12` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.12` |
+| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.14` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.14` |
 
 ---
 
 ## 核心特性
 
+- **本地 `agy` Token 流量计（`/usage` & `/tokens`）**：增量解析本地 `<agyDataDir>/brain/*/.system_generated/logs/transcript.jsonl` 与 SQLite 元数据（`conversation_summaries.db`），支持 `5h` / `今日` / `7天` / `30天` / `全部` 时间窗切换，直观展示总调用次数、主/子代理拆分、非缓存输入、缓存读取（含命中率）与输出 Token、各模型比例条、Agent 分布与高耗对话 Top 6，方便与官方 5h/周配额直接对照。
+- **全面适配 `agy` v1.5.11+ ACP 协议**：支持 `elicitation/create` 内联交互表单、优先 `session/resume` 无重放快速恢复、原生 `auto` 沙箱模式与 `--sandbox`/`--agent` 启动选项、CLI 运行中 `⚡ Steer` 实时纠偏、工具内联 Diff 与任务进度条展示，并默认纳入 `~/.agents/skills` 技能目录发现。
 - **手机远程查看与双向操控（`/remote` · 自建 VPS 中继 + Mobile PWA + Android APK）**：在 VS Code 内一键开启 ZeroG Remote，通过自建零依赖 VPS 中继（支持共享 Access Key 与多用户独立账号 `users.json`），手机扫码或输 6 位配对码即可实时同步查看全部桌面标签页流式输出、发消息/传图/中途 `⚡ Steer`/停止、远程审批工具权限、切换模型与模式、新建/切换标签页与加载历史对话，并支持随时切换「仅查看」模式或踢出设备。
 - **多标签并行工作区**：右侧编辑器分组独立并行多会话，标签标题自动跟随主题，窗口重载后完整恢复。
 - **插件内账号登录与一键切换（`/login`、`/switch`、`/account`、`/logout`）**：基于 `agy acp` 官方认证协议，检测到 `agy` 未登录时在对话框上方展示轻提示登录胶囊，支持一键浏览器 OAuth 登录/切号（自动清空旧额度缓存、重连全部标签页并刷新 `/usage`），并提供企业号与终端登录回退。

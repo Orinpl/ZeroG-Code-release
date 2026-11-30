@@ -1247,7 +1247,7 @@ function getSkillSearchDirs(workCwd, explicitDirs) {
   } else if (Array.isArray(bridgeConfig.skillDirs)) {
     rawList = bridgeConfig.skillDirs;
   } else {
-    rawList = [GEMINI_SKILLS_DIR];
+    rawList = [GEMINI_SKILLS_DIR, path.join(os.homedir(), '.agents', 'skills')];
   }
 
   const out = [];
