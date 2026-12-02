@@ -12,22 +12,25 @@
 
 ---
 
-## 最新版本（`v0.7.15`）
+## 最新版本（`v0.7.19`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.15.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.15` |
+| `dist/zerog-code-0.7.19.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.19` |
 | `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.7.0` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
 | `remote-relay/` | 零依赖自建 VPS 远程中继服务（`server.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.0.0` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排模块、MCP 服务及解压版 Chrome 拓展 | `2.7.0` |
-| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.15` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.15` |
+| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.19` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.19` |
 
 ---
 
 ## 核心特性
 
+- **内置 `agy` 出口 IP 与网络诊断（`/ip` · `/net`）**：一键并发探测代理模式、AI/Google 分流通道出口 IP 与 GeoIP 归属、普通海外对比通道、Google 后端复连 RTT、`agy` 进程活跃外连及近 24h 地区拦截日志，支持错误横幅快捷联动与一键 **`↻ 换连接`**（重启 `agy acp` 重置复用长连接并无感恢复会话）。
+- **Markdown 嵌套列表与回复后后台任务感知**：桌面端与 Mobile PWA 全面支持多级嵌套列表及有序列表编号保持；当回复已输出但后台任务挂起时自动切换显式状态，提供一键 **`定位任务`** 与 **`结束本轮`** 控制，并默认设置非交互子进程环境变量防命令卡死。
+- **`agy` v1.5.18–v1.5.20 深度适配与会话管理增强**：支持 MCP 工具返回预览、跨应用会话过滤、未保存编辑器缓冲区实时读取、`/resume` SQLite FTS5 全文搜索、`/storage` 本地会话磁盘压缩与清理、`/find` 对话内搜索与 `/rewind` 无损回滚重发。
 - **历史图片完整回放与失败调用紧凑折叠**：重载或 `/resume` 时自动从本地 `transcript.jsonl`（`.user_uploaded/`）与 Web 磁盘存储补全用户历史截图，支持 `/fork` 保留历史图片、点击缩略图放大预览（Lightbox / 在编辑器打开），并将失败的工具调用默认保持折叠（悬停预览报错、点击按需展开）。
 - **本地 `agy` Token 流量计（`/usage` & `/tokens`）**：增量解析本地 `<agyDataDir>/brain/*/.system_generated/logs/transcript.jsonl` 与 SQLite 元数据（`conversation_summaries.db`），支持 `5h` / `今日` / `7天` / `30天` / `全部` 时间窗切换，直观展示总调用次数、主/子代理拆分、非缓存输入、缓存读取（含命中率）与输出 Token、各模型比例条、Agent 分布与高耗对话 Top 6，方便与官方 5h/周配额直接对照。
 - **全面适配 `agy` v1.5.11+ ACP 协议**：支持 `elicitation/create` 内联交互表单、优先 `session/resume` 无重放快速恢复、原生 `auto` 沙箱模式与 `--sandbox`/`--agent` 启动选项、CLI 运行中 `⚡ Steer` 实时纠偏、工具内联 Diff 与任务进度条展示，并默认纳入 `~/.agents/skills` 技能目录发现。

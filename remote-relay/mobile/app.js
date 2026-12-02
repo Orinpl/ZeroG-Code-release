@@ -196,37 +196,47 @@
 
     const lines = replaced.split('\n');
     const out = [];
-    let inUl = false;
-    let inOl = false;
     let para = [];
+    const hrRe = /^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/;
+    const parseListLine = (ln) => {
+      if (!ln || hrRe.test(ln)) return null;
+      const ul = ln.match(/^(\s*)[-*+]\s+(.*)$/);
+      if (ul) {
+        return { type: 'ul', indent: ul[1].replace(/\t/g, '    ').length, num: null, text: ul[2] };
+      }
+      const ol = ln.match(/^(\s*)(\d+)\.\s+(.*)$/);
+      if (ol) {
+        return { type: 'ol', indent: ol[1].replace(/\t/g, '    ').length, num: Number(ol[2]), text: ol[3] };
+      }
+      return null;
+    };
 
     const flushPara = () => {
       if (!para.length) return;
       out.push(`<p>${para.map(renderInlineMd).join('<br/>')}</p>`);
       para = [];
     };
-    const closeLists = () => {
-      if (inUl) { out.push('</ul>'); inUl = false; }
-      if (inOl) { out.push('</ol>'); inOl = false; }
-    };
 
-    for (const line of lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       const fenceMatch = line.match(/^\x00FENCE(\d+)\x00$/);
       if (fenceMatch) {
         flushPara();
-        closeLists();
         out.push(fences[Number(fenceMatch[1])] || '');
         continue;
       }
       if (!line.trim()) {
         flushPara();
-        closeLists();
+        continue;
+      }
+      if (hrRe.test(line)) {
+        flushPara();
+        out.push('<hr/>');
         continue;
       }
       const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
       if (hMatch) {
         flushPara();
-        closeLists();
         const lvl = hMatch[1].length;
         out.push(`<h${lvl}>${renderInlineMd(hMatch[2])}</h${lvl}>`);
         continue;
@@ -234,31 +244,110 @@
       const bqMatch = line.match(/^>\s?(.*)$/);
       if (bqMatch) {
         flushPara();
-        closeLists();
         out.push(`<blockquote>${renderInlineMd(bqMatch[1])}</blockquote>`);
         continue;
       }
-      const ulMatch = line.match(/^\s*[-*+]\s+(.+)$/);
-      if (ulMatch) {
+      const firstListItem = parseListLine(line);
+      if (firstListItem) {
         flushPara();
-        if (inOl) { out.push('</ol>'); inOl = false; }
-        if (!inUl) { out.push('<ul>'); inUl = true; }
-        out.push(`<li>${renderInlineMd(ulMatch[1])}</li>`);
+        const stack = [];
+        let listHtml = '';
+        const openList = (item) => {
+          const startAttr = item.type === 'ol' && item.num !== 1 ? ` start="${item.num}"` : '';
+          listHtml += `<${item.type}${startAttr}>`;
+          stack.push({ type: item.type, indent: item.indent, hasOpenLi: false });
+        };
+        const closeTopList = () => {
+          const top = stack.pop();
+          if (!top) return;
+          if (top.hasOpenLi) listHtml += '</li>';
+          listHtml += `</${top.type}>`;
+        };
+        const appendItem = (item) => {
+          const top = stack[stack.length - 1];
+          if (top.hasOpenLi) listHtml += '</li>';
+          const valAttr = item.type === 'ol' ? ` value="${item.num}"` : '';
+          listHtml += `<li${valAttr}>${renderInlineMd(item.text)}`;
+          top.hasOpenLi = true;
+        };
+
+        openList(firstListItem);
+        appendItem(firstListItem);
+
+        while (i + 1 < lines.length) {
+          let nextIdx = i + 1;
+          let ln = lines[nextIdx];
+          let sawBlank = false;
+          if (!ln.trim()) {
+            let peek = nextIdx;
+            while (peek < lines.length && !lines[peek].trim()) peek++;
+            if (peek >= lines.length) break;
+            const peekItem = parseListLine(lines[peek]);
+            if (!peekItem) break;
+            if (
+              peekItem.type === 'ol' &&
+              peekItem.num === 1 &&
+              stack.length >= 1 &&
+              peekItem.indent <= stack[0].indent &&
+              stack[0].type === 'ol'
+            ) {
+              break;
+            }
+            nextIdx = peek;
+            ln = lines[nextIdx];
+            sawBlank = true;
+          }
+
+          const item = parseListLine(ln);
+          if (item) {
+            let top = stack[stack.length - 1];
+            if (item.indent > top.indent) {
+              openList(item);
+              appendItem(item);
+            } else {
+              while (stack.length > 1 && item.indent <= stack[stack.length - 2].indent) {
+                closeTopList();
+              }
+              top = stack[stack.length - 1];
+              if (item.type !== top.type) {
+                if (item.indent <= top.indent) closeTopList();
+                openList(item);
+                appendItem(item);
+              } else {
+                if (item.indent < top.indent && stack.length === 1) {
+                  top.indent = item.indent;
+                }
+                appendItem(item);
+              }
+            }
+            i = nextIdx;
+            continue;
+          }
+
+          const leadIndent = (ln.match(/^(\s*)/)[1] || '').replace(/\t/g, '    ').length;
+          const top = stack[stack.length - 1];
+          if (
+            !sawBlank &&
+            leadIndent > top.indent &&
+            !/^\x00FENCE\d+\x00$/.test(ln) &&
+            !hrRe.test(ln) &&
+            !/^\s*(#{1,4})\s+/.test(ln) &&
+            !/^\s*>\s?/.test(ln)
+          ) {
+            listHtml += `<br/>${renderInlineMd(ln.trim())}`;
+            i = nextIdx;
+            continue;
+          }
+          break;
+        }
+
+        while (stack.length > 0) closeTopList();
+        out.push(listHtml);
         continue;
       }
-      const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
-      if (olMatch) {
-        flushPara();
-        if (inUl) { out.push('</ul>'); inUl = false; }
-        if (!inOl) { out.push('<ol>'); inOl = true; }
-        out.push(`<li>${renderInlineMd(olMatch[1])}</li>`);
-        continue;
-      }
-      closeLists();
       para.push(line);
     }
     flushPara();
-    closeLists();
     return out.join('');
   }
 

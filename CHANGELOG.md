@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.19
+- **Built-in `agy` Egress IP & Network Diagnostics (`/ip`, `/net`, topbar globe button, Command Palette)**:
+  - Added `src/networkDiag.js` to concurrently inspect proxy configuration (`HTTP(S)_PROXY` / system proxy / `settings.json`), AI/Google split-routing egress IP (`ip` / `loc` / `colo` + GeoIP ASN & city), general overseas comparison channel, direct CN baseline, Google Antigravity backend RTT (`daily-cloudcode-pa.googleapis.com`, `aicode.googleapis.com`, `www.gstatic.com`), active `agy` process external connections, and recent 24h `acp-server-*.log` location rejection records (`Detected location: CN/HK`, `User location is not supported`).
+  - Added the `/ip` (alias `/net`) popover panel (`#netPopover`) and topbar status button (`#netBtn`) with color-coded health indicators, split-routing explanation, click-to-copy IP, full report copy, clickable log jump, and one-click **↻ Reconnect (`reconnectAgyNetwork`)** to restart `agy acp` and reset stale HTTP/2 connections across open tabs.
+  - Added Command Palette actions `ZeroG: Check agy Egress IP & Network (/ip)` (`agyTabs.checkNetwork`) and `ZeroG: Reconnect agy (Reset Connections)` (`agyTabs.reconnectAgy`).
+  - Enhanced chat error banners: automatically attaches **Check Egress IP (`/ip`)** and **↻ Reconnect agy** quick-action buttons when region or network timeout errors occur.
+
+## 0.7.18
+- **Markdown Nested List & Ordered Numbering Fix (`media/chat.js`, `media/chat.css`, `remote-relay/mobile/app.js`, `remote-relay/mobile/app.css`)**:
+  - **Fix Reset Ordered List Numbers (`1. / 1. / 1.`)**: replaced the flat single-level list loops in both desktop webview (`media/chat.js`) and mobile relay (`remote-relay/mobile/app.js`) with an indentation-aware stack parser that preserves `<ol start="...">` and `<li value="...">` across nested sub-lists, blank-line loose lists, indented continuation lines, and fenced code blocks.
+  - **Proper Nested List Hierarchy**: indented sub-bullets / sub-numbered lists now nest cleanly inside their parent `<li>` with tightened nested list spacing (`li > ul, li > ol`).
+
+## 0.7.17
+- **Post-Reply Background Task Awareness & Non-Interactive ACP Safeguards (`media/chat.js`, `media/chat.css`, `src/chatPanel.js`, `src/acpClient.js`)**:
+  - **Detect Post-Reply Waiting on Background Tasks**: tracks live turn stream activity and unfinished `in_progress` / background tool calls; when assistant output has stopped streaming for `15s` while `agy acp` keeps the turn open waiting for a lingering background task or subagent, the working indicator switches from misleading `Generating…` to an explicit `回复已输出 · 等待后台任务（<task>）` / `回复已输出 · 等待会话结束…` status with idle & total elapsed timers (automatically reverting if live streaming resumes).
+  - **One-Click Locate & Finish Controls**: adds contextual `定位任务` (expands & scrolls to the hanging tool card with highlight) and `结束本轮` / `结束并发送队列` buttons directly in the working bar so users can cleanly cancel hung background tasks and flush queued prompts without guessing.
+  - **Non-Interactive ACP Child Env Defaults**: sets `PAGER=cat`, `GIT_PAGER=cat`, and `GIT_TERMINAL_PROMPT=0` on the hidden `agy acp` process (unless overridden by `extraEnv`) to prevent CLI commands from hanging on interactive pagers or credential prompts.
+
+## 0.7.16
+- **Antigravity CLI (`agy` v1.5.18–v1.5.20) ACP & Productivity Upgrades (`src/chatPanel.js`, `src/conversationsManager.js`, `src/acpClient.js`, `src/tokenMeter.js`, `src/webBrainClient.js`, `src/webHistoryStore.js`, `extension.js`, `media/chat.js`, `media/chat.css`, `package.json`)**:
+  - **P0 — ACP MCP Output Preservation, Cross-App Session Filtering & Live Editor Buffers**:
+    - Updated `extractSlimToolExtras` (`src/chatPanel.js`) to preserve bounded tool output (`outputText`, up to 4 KB) for MCP and non-diff tools restored in `agy v1.5.19` alongside a compact 25-line preview for `read` tools, so expanding MCP tool cards shows live & replayed responses.
+    - Updated `readLocalSessionsFast` (`src/chatPanel.js`) to filter `conversation_summaries.db` by `app_data_dir` and local `.db` presence, matching `agy v1.5.20` `session/list` isolation and avoiding `-32002` clicks on other apps' sessions.
+    - Updated file attachment loading (`src/chatPanel.js`, `src/webBrainClient.js`) to read open VS Code `TextDocument` buffers (including unsaved dirty edits) before falling back to disk, leveraging `agy acp`'s attached-buffer support.
+  - **P1 — `/resume` Full-Text Search (FTS5), Local Storage Manager & In-Conversation Navigation / Rewind**:
+    - Added instant SQLite FTS5 full-text search across `conversations_fts` (`title`, `user_body`, `agent_body`) plus Web Brain history in `/resume` with highlighted match snippets (`searchLocalSessionsFts`, `searchWebHistorySessions`).
+    - Added `src/conversationsManager.js` and a collapsible **Local storage (`agy conversations`)** panel inside `/usage` (plus `/storage` and a `💾 存储` button in `/resume`): displays total saved conversations & disk usage, largest sessions, one-click `agy conversations compact` / undo / delete-backups, and two-step dry-run-previewed `agy conversations clean`.
+    - Added in-conversation search (`Ctrl+F` / `/find`), user-turn navigation (`Ctrl+Alt+[` / `Ctrl+Alt+]` and pinned-prompt `‹`/`›` arrows), and non-destructive in-place **↩ Rewind** (`/rewind`, user-card button, and right-click menu) that rewinds the current tab and loads the original prompt back into the composer without modifying workspace files or deleting the original session.
+  - **P2 — Opt-In Isolation, CLI Auto-Compact Visualization & Thinking Preference (Zero Extra Quota by Default)**:
+    - Added opt-in `agyTabs.acpProcessPerSession` (`--process-per-session`, default `false`) for isolated per-session worker processes and native editor HTTP MCP support.
+    - Added opt-in `agyTabs.cliAutoCompactOverride` (`AGY_CLI_AUTO_COMPACT_OVERRIDE`, default `""` = CLI default) and CLI-aligned **Auto-compact threshold** visualization inside `/usage` (`Context window` threshold marker, checkpoint count from `tokenMeter.js`, quick CLI `/compact` button) and `/model` popover.
+    - Added opt-in `agyTabs.defaultShowThinking` (default `false`) and `/thinking [on|off]` command to control whether thinking blocks stay expanded by default.
+
 ## 0.7.15
 - **Restore User-Sent Images in CLI & Web Conversation History (`src/webHistoryStore.js`, `src/chatPanel.js`, `src/sessionFork.js`, `extension.js`, `media/chat.js`, `media/chat.css`)**:
   - **CLI History Image Rehydration (`readCliTranscriptUserMedia`, `ChatSessionPanel`)**: restores user-uploaded images from `<agyDataDir>/brain/<sessionId>/.system_generated/logs/transcript.jsonl` (`USER_INPUT.media` → `.user_uploaded/`) when `agy acp session/load` replays historical `user_message_chunk`s without native `image` blocks, with consecutive-user-turn splitting (`user_turn_boundary`), native-image deduping (`sawNativeImage`), and fast `webview.asWebviewUri` loading via `<agyDataDir>` added to `localResourceRoots`.

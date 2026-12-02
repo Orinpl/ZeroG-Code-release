@@ -427,6 +427,7 @@ html, body {
 .md h2 { font-size: 16px; }
 .md h3 { font-size: 14.5px; }
 .md ul, .md ol { margin: 4px 0 8px; padding-left: 20px; }
+.md li > ul, .md li > ol { margin: 3px 0; }
 .md li { margin: 2px 0; }
 .md blockquote {
   margin: 6px 0;
