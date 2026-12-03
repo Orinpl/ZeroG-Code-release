@@ -7,7 +7,7 @@
 .PARAMETER RepoDir
   Path to the cloned ZeroG-Code repository root. Auto-detected if run from inside the repo.
 .PARAMETER AutoClone
-  If RepoDir cannot be found locally, clone https://github.com/orinplin99-maker/ZeroG-Code-release.git automatically.
+  If RepoDir cannot be found locally, clone https://github.com/Orinpl/ZeroG-Code-release.git automatically.
 .PARAMETER Editor
   Editor CLI(s) to install into: code, cursor, or code,cursor. Default: code.
 .PARAMETER InstallAgy
@@ -55,7 +55,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$RepoUrl = 'https://github.com/orinplin99-maker/ZeroG-Code-release.git'
+$RepoUrl = 'https://github.com/Orinpl/ZeroG-Code-release.git'
 
 function Ok($m)   { Write-Host "[OK]   $m" -ForegroundColor Green }
 function Info($m) { Write-Host "[..]   $m" }
@@ -185,7 +185,7 @@ if (-not $SkipVsCode) {
   $buildScript = Join-Path $resolvedRepo 'scripts\build_vsix.ps1'
 
   $extName = 'zerog-code'
-  $extPublisher = 'orinplin99-maker'
+  $extPublisher = 'Orinpl'
   $extVersion = ''
   $prebuiltVsix = ''
 
@@ -242,8 +242,8 @@ if (-not $SkipVsCode) {
 
     $installedAny = $true
     Info "Installing $extId@$extVersion into $ed ..."
-    foreach ($old in @('local.antigravity-tabs', 'orinpl.ccweb-for-antigravity')) {
-      if ($old -ne $extId -and (& $cli.Source --list-extensions 2>$null | Where-Object { $_ -eq $old })) {
+    foreach ($old in @('local.antigravity-tabs', 'orinpl.ccweb-for-antigravity', 'orinplin99-maker.zerog-code')) {
+      if ($old -ine $extId -and (& $cli.Source --list-extensions 2>$null | Where-Object { $_ -ieq $old })) {
         Info "Removing legacy extension $old"
         & $cli.Source --uninstall-extension $old 2>&1 | ForEach-Object { "       $_" }
       }

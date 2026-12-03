@@ -2,11 +2,11 @@
 
 本文档覆盖 **ZeroG Code** 全栈 4 大组件的完整安装、配置与验证步骤：
 1. **Antigravity CLI (`agy`)** — 本地 CLI 引擎底座
-2. **ZeroG Code 插件（VS Code / Cursor）** — 预打包文件 [`dist/zerog-code-0.7.19.vsix`](dist/zerog-code-0.7.19.vsix)
+2. **ZeroG Code 插件（VS Code / Cursor）** — 预打包文件 [`dist/zerog-code-0.7.20.vsix`](dist/zerog-code-0.7.20.vsix)
 3. **本地 Web Bridge 守护进程 + MCP 服务** — [`web-bridge/`](web-bridge/)（运行于 `http://127.0.0.1:18765`）
 4. **Chrome MV3 浏览器拓展（`ZeroG Code — Gemini Web Bridge`）** — 预打包文件 [`dist/zerog-code-chrome-extension-2.7.0.zip`](dist/zerog-code-chrome-extension-2.7.0.zip)（解压源码同见 [`web-bridge/chrome-extension/`](web-bridge/chrome-extension/)）
 
-> 发布仓库（公开）：[https://github.com/orinplin99-maker/ZeroG-Code-release](https://github.com/orinplin99-maker/ZeroG-Code-release) · 源码仓库：[https://github.com/orinplin99-maker/ZeroG-Code](https://github.com/orinplin99-maker/ZeroG-Code)
+> 发布仓库（公开）：[https://github.com/Orinpl/ZeroG-Code-release](https://github.com/Orinpl/ZeroG-Code-release) · 源码仓库：[https://github.com/Orinpl/ZeroG-Code](https://github.com/Orinpl/ZeroG-Code)
 
 ---
 
@@ -30,7 +30,7 @@
 
 | 产物路径 | 组件 | 版本 | 用途 |
 |---|---|---|---|
-| `dist/zerog-code-0.7.19.vsix` | ZeroG Code VS Code / Cursor 插件 | `0.7.19` | 离线安装到 VS Code / Cursor（Extension ID：`orinplin99-maker.zerog-code`） |
+| `dist/zerog-code-0.7.20.vsix` | ZeroG Code VS Code / Cursor 插件 | `0.7.20` | 离线安装到 VS Code / Cursor（Extension ID：`orinpl.zerog-code`） |
 | `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge Chrome 拓展 | `2.7.0` | 解压后在 Chrome `chrome://extensions/` 加载 |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机客户端（可选） | `1.0.0` | 安装到 Android 手机，配合自建 `remote-relay/` 远程操控桌面会话 |
 | `remote-relay/` | ZeroG Remote 自建 VPS 中继服务（可选） | `1.0.0` | 零依赖 Node.js 服务端（支持多用户 `users.json` 与一键 `deploy.sh`） |
@@ -71,7 +71,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\zerog-code-deploy\scripts\depl
 
 > **新机零前置保障**：`deploy.ps1` 检测到本机未安装 `agy` CLI 时会**自动调用官方安装脚本完成部署**，并且会先把 VSIX、Web Bridge、Chrome 拓展和 MCP 全部落盘，最后再检测登录态；若刚装完尚未登录，只需在终端执行一次 `agy` 完成浏览器登录即可，无需重跑部署脚本。
 >
-> **安全升级保障**：`deploy.ps1` 会自动卸载历史旧 ID（`local.antigravity-tabs`、`orinpl.ccweb-for-antigravity`）避免命令冲突，更新前自动停止旧 Web Bridge，且**绝不覆盖**用户的 `state.json`、`web_usage.json`、`LOCAL_TOOL_INDEX.md` 和 `bridge.config.json`。
+> **安全升级保障**：`deploy.ps1` 会自动卸载历史旧 ID（`local.antigravity-tabs`、`orinpl.ccweb-for-antigravity`、`orinplin99-maker.zerog-code`）避免命令冲突，更新前自动停止旧 Web Bridge，且**绝不覆盖**用户的 `state.json`、`web_usage.json`、`LOCAL_TOOL_INDEX.md` 和 `bridge.config.json`。
 
 脚本执行完后，按下方 **第四步** 加载一次 Chrome 拓展即可。
 
@@ -113,12 +113,12 @@ agy
 #### 2) 安装 ZeroG Code 插件（VS Code / Cursor）
 ```powershell
 # VS Code
-code --install-extension .\dist\zerog-code-0.7.19.vsix --force
+code --install-extension .\dist\zerog-code-0.7.20.vsix --force
 
 # Cursor（可选）
-cursor --install-extension .\dist\zerog-code-0.7.19.vsix --force
+cursor --install-extension .\dist\zerog-code-0.7.20.vsix --force
 ```
-也可在 VS Code 左侧 **Extensions** 面板右上角 `...` → **Install from VSIX...** 中选择 `dist/zerog-code-0.7.19.vsix`。
+也可在 VS Code 左侧 **Extensions** 面板右上角 `...` → **Install from VSIX...** 中选择 `dist/zerog-code-0.7.20.vsix`。
 
 #### 3) 部署并启动本地 Web Bridge 与 MCP 服务
 ```powershell
@@ -173,7 +173,7 @@ Expand-Archive -Path .\dist\zerog-code-chrome-extension-2.7.0.zip -DestinationPa
 完成上述步骤后，运行以下两条校验命令：
 
 ```powershell
-# 1. 验证 VS Code 插件版本（应为 orinplin99-maker.zerog-code@0.7.19，且无旧版残留）
+# 1. 验证 VS Code 插件版本（应为 orinpl.zerog-code@0.7.20，且无旧版残留）
 code --list-extensions --show-versions | Select-String "zerog-code|ccweb|antigravity-tabs"
 
 # 2. 验证本地 Web Bridge 与 Chrome 拓展实时握手
@@ -181,7 +181,7 @@ Invoke-RestMethod http://127.0.0.1:18765/status | Select-Object ok, browserOnlin
 ```
 
 预期正常输出：
-- `orinplin99-maker.zerog-code@0.7.19`
+- `orinpl.zerog-code@0.7.20`
 - `ok: True` 且 `browserOnline: True`
 
 随后在 VS Code / Cursor 中：

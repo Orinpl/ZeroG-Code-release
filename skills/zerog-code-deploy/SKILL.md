@@ -1,16 +1,16 @@
 ---
 name: zerog-code-deploy
-description: End-to-end deployment skill for ZeroG Code (orinplin99-maker.zerog-code): verifies Node.js, automatically installs Antigravity CLI (agy) when missing, installs or rebuilds the ZeroG Code VS Code / Cursor VSIX extension (dist/zerog-code-0.7.19.vsix), deploys & starts the local Gemini Web Bridge daemon (~/.gemini/web-bridge), registers the gemini-web-agent MCP server, and guides loading & verifying the Chrome MV3 extension (dist/zerog-code-chrome-extension-2.7.0.zip / web-bridge/chrome-extension). Use when the user asks to "deploy ZeroG Code", "部署 ZeroG Code", "新电脑安装 ZeroG Code", "安装 ZeroG Code 插件和浏览器拓展", "配置 Web Bridge 和 Chrome 拓展", or "fix ZeroG Code web bridge / chrome extension".
+description: End-to-end deployment skill for ZeroG Code (orinpl.zerog-code): verifies Node.js, automatically installs Antigravity CLI (agy) when missing, installs or rebuilds the ZeroG Code VS Code / Cursor VSIX extension (dist/zerog-code-0.7.20.vsix), deploys & starts the local Gemini Web Bridge daemon (~/.gemini/web-bridge), registers the gemini-web-agent MCP server, and guides loading & verifying the Chrome MV3 extension (dist/zerog-code-chrome-extension-2.7.0.zip / web-bridge/chrome-extension). Use when the user asks to "deploy ZeroG Code", "部署 ZeroG Code", "新电脑安装 ZeroG Code", "安装 ZeroG Code 插件和浏览器拓展", "配置 Web Bridge 和 Chrome 拓展", or "fix ZeroG Code web bridge / chrome extension".
 ---
 
 # ZeroG Code — Full-Stack Deployment SOP
 
-Deploys all four components of **ZeroG Code** on Windows from [https://github.com/orinplin99-maker/ZeroG-Code-release](https://github.com/orinplin99-maker/ZeroG-Code-release). **If `agy` CLI is not installed yet, `deploy.ps1` automatically installs it via the official installer (`irm https://antigravity.google/cli/install.ps1 | iex`)** before deploying the remaining components. For human-readable manual instructions, see [`DEPLOY.md`](../../DEPLOY.md).
+Deploys all four components of **ZeroG Code** on Windows from [https://github.com/Orinpl/ZeroG-Code-release](https://github.com/Orinpl/ZeroG-Code-release). **If `agy` CLI is not installed yet, `deploy.ps1` automatically installs it via the official installer (`irm https://antigravity.google/cli/install.ps1 | iex`)** before deploying the remaining components. For human-readable manual instructions, see [`DEPLOY.md`](../../DEPLOY.md).
 
 | Component | Source / Prebuilt Package in Repo | Runtime Target |
 |---|---|---|
 | **Antigravity CLI (`agy`)** | Auto-installed automatically when missing (`irm https://antigravity.google/cli/install.ps1 \| iex`) | `%LOCALAPPDATA%\agy\bin\agy.exe` |
-| **ZeroG Code Extension** | Prebuilt `dist/zerog-code-0.7.19.vsix` (source: repo root + `scripts/build_vsix.ps1`) | VS Code / Cursor (`orinplin99-maker.zerog-code`) |
+| **ZeroG Code Extension** | Prebuilt `dist/zerog-code-0.7.20.vsix` (source: repo root + `scripts/build_vsix.ps1`) | VS Code / Cursor (`orinpl.zerog-code`) |
 | **Local Web Bridge + MCP** | `web-bridge/` (`server.mjs`, `mcp-server.mjs`, `*.ps1`) + shared MCP helpers | `%USERPROFILE%\.gemini\web-bridge\` (`http://127.0.0.1:18765`) + `~/.gemini/config/mcp_config.json` |
 | **Chrome MV3 Extension** | Prebuilt `dist/zerog-code-chrome-extension-2.7.0.zip` & unpacked `web-bridge/chrome-extension/` (builder: `scripts/build_chrome_ext.ps1`) | `%USERPROFILE%\.gemini\web-bridge\chrome-extension\` (loaded unpacked in Chrome) |
 
@@ -53,11 +53,11 @@ On macOS / Linux, use the bash counterpart with the same flags (kebab-case). It 
 | `2` | `agy` CLI auto-install failed (or `-NoInstallAgy` was passed) | Check network/proxy, or ask user to run `irm https://antigravity.google/cli/install.ps1 \| iex`, then rerun. |
 | `3` | **All components are already deployed**, but `agy` is not signed in yet | **Sign-in is interactive.** Ask user to run `agy` in a terminal (or VS Code Command Palette → `ZeroG: Sign In to Antigravity CLI (agy)`) to finish browser login; no need to re-run full deploy. (If output mentions `User location is not supported`, it is a network/region proxy issue.) |
 | `4` | VSIX build / lookup failed | Verify `package.json` is valid JSON and `media/icon.png` exists, or verify `dist/zerog-code-*.vsix`. |
-| `5` | VS Code / Cursor install verification failed | Check `code` / `cursor` is on PATH, or run `code --install-extension dist\zerog-code-0.7.19.vsix --force`. |
+| `5` | VS Code / Cursor install verification failed | Check `code` / `cursor` is on PATH, or run `code --install-extension dist\zerog-code-0.7.20.vsix --force`. |
 | `6` | Local Web Bridge failed to start | Inspect `%USERPROFILE%\.gemini\web-bridge\bridge.log` and check port `18765` conflicts. |
 | `7` | `ZeroG-Code` repo not found | Pass `-RepoDir <path>` or rerun with `-AutoClone`. |
 
-> **Safe upgrade guarantee**: `deploy.ps1` auto-installs `agy` when missing (use `-NoInstallAgy` to disable), automatically removes legacy extension IDs (`local.antigravity-tabs`, `orinpl.ccweb-for-antigravity`) to prevent `agyTabs.*` command collisions, stops the old bridge before updating `server.mjs`, and **never overwrites** user state/config files (`state.json`, `web_usage.json`, `LOCAL_TOOL_INDEX.md`, `bridge.config.json`).
+> **Safe upgrade guarantee**: `deploy.ps1` auto-installs `agy` when missing (use `-NoInstallAgy` to disable), automatically removes legacy extension IDs (`local.antigravity-tabs`, `orinpl.ccweb-for-antigravity`, `orinplin99-maker.zerog-code`) to prevent `agyTabs.*` command collisions, stops the old bridge before updating `server.mjs`, and **never overwrites** user state/config files (`state.json`, `web_usage.json`, `LOCAL_TOOL_INDEX.md`, `bridge.config.json`).
 
 ---
 
@@ -89,7 +89,7 @@ Invoke-RestMethod http://127.0.0.1:18765/status | Select-Object ok, browserOnlin
 ```
 
 Expected healthy result:
-- `code --list-extensions --show-versions` shows `orinplin99-maker.zerog-code@0.7.19` (and no legacy `orinpl.ccweb-for-antigravity` or `local.antigravity-tabs`).
+- `code --list-extensions --show-versions` shows `orinpl.zerog-code@0.7.20` (and no legacy `orinplin99-maker.zerog-code`, `orinpl.ccweb-for-antigravity`, or `local.antigravity-tabs`).
 - `http://127.0.0.1:18765/status` returns `ok: True` and `browserOnline: True`.
 
 Finally, instruct the user:

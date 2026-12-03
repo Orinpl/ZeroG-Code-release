@@ -10,7 +10,7 @@
 #   6 = Web Bridge failed to start, 7 = repository not found.
 set -uo pipefail
 
-REPO_URL="https://github.com/orinplin99-maker/ZeroG-Code-release.git"
+REPO_URL="https://github.com/Orinpl/ZeroG-Code-release.git"
 REPO_DIR=""
 AUTO_CLONE=0
 EDITOR="code"
@@ -146,11 +146,11 @@ const rel=tryJson(p.join(repo,"release.json"));
 const pkg=tryJson(p.join(repo,"package.json"));
 if(pkg&&pkg.version&&pkg.publisher&&pkg.name){
   const f=p.join(repo,"dist",`${pkg.name}-${pkg.version}.vsix`);
-  if(fs.existsSync(f)){console.log([f,`${pkg.publisher}.${pkg.name}`,pkg.version].join("\t"));process.exit(0)}
+  if(fs.existsSync(f)){console.log([f,`${pkg.publisher}.${pkg.name}`.toLowerCase(),pkg.version].join("\t"));process.exit(0)}
 }
 if(rel&&rel.vsix){
   const f=p.isAbsolute(rel.vsix)?rel.vsix:p.join(repo,rel.vsix);
-  if(fs.existsSync(f)){console.log([f,`${rel.publisher}.${rel.name}`,rel.version].join("\t"));process.exit(0)}
+  if(fs.existsSync(f)){console.log([f,`${rel.publisher}.${rel.name}`.toLowerCase(),rel.version].join("\t"));process.exit(0)}
 }
 const dist=p.join(repo,"dist");
 if(fs.existsSync(dist)){
@@ -196,8 +196,8 @@ if(fs.existsSync(dist)){
     INSTALLED_ANY=1
 
     if [ -n "$EXT_ID" ]; then
-      for legacy in local.antigravity-tabs orinpl.ccweb-for-antigravity; do
-        if "$CLI" --list-extensions 2>/dev/null | grep -qx "$legacy"; then
+      for legacy in local.antigravity-tabs orinpl.ccweb-for-antigravity orinplin99-maker.zerog-code; do
+        if [ "$legacy" != "$EXT_ID" ] && "$CLI" --list-extensions 2>/dev/null | grep -qix "$legacy"; then
           info "Removing legacy extension $legacy"
           "$CLI" --uninstall-extension "$legacy" >/dev/null 2>&1 || true
         fi
@@ -207,7 +207,7 @@ if(fs.existsSync(dist)){
     info "Installing ${EXT_ID:-$VSIX_PATH} into $editor ..."
     "$CLI" --install-extension "$VSIX_PATH" --force || true
     LISTED="$("$CLI" --list-extensions --show-versions 2>/dev/null || true)"
-    if [ -n "$EXT_ID" ] && printf '%s\n' "$LISTED" | grep -qx "$EXT_ID@$EXT_VERSION"; then
+    if [ -n "$EXT_ID" ] && printf '%s\n' "$LISTED" | grep -qix "$EXT_ID@$EXT_VERSION"; then
       ok "$editor: $EXT_ID@$EXT_VERSION"
     elif [ -z "$EXT_ID" ] && [ -n "$LISTED" ]; then
       ok "$editor: extension installed"

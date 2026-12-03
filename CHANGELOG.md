@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.20
+- **On-Demand CLI Quota Fetching & Suppress Background Auto-Updater Console Popup (`src/chatPanel.js`, `src/acpClient.js`, `src/conversationsManager.js`)**:
+  - Removed all background automatic `agy -p /usage` polling (tab initialization, auth reconnect, 60s mid-turn timer `_cliQuotaTimer`, and post-turn sync); CLI quota is now fetched **only** when opening the `/usage` panel (when empty or older than 2 minutes) or clicking manual refresh (`⟳`).
+  - Added `AGY_CLI_DISABLE_AUTO_UPDATE=1` to child process `env` when ZeroG Code invokes `agy` (`fetchQuota`, `acpClient`, `conversationsManager`) so hidden background calls no longer trigger detached auto-updater console/Terminal window flashes on Windows while keeping manual `agy update` and interactive terminal auto-updates unaffected.
+- **Restore `Orinpl` Publisher & Repository Migration (`package.json`, `DEPLOY.md`, `readme.md`, `scripts/setup.ps1`, `skills/zerog-code-deploy/`)**:
+  - Restored publisher to `Orinpl` (`orinpl.zerog-code`) and updated repository links to `https://github.com/Orinpl/ZeroG-Code` and `https://github.com/Orinpl/ZeroG-Code-release`.
+  - Added `orinplin99-maker.zerog-code` to legacy extension auto-cleanup lists in `setup.ps1`, `deploy.ps1`, and `deploy.sh`, and made extension ID verification case-insensitive in `deploy.sh`.
+
 ## 0.7.19
 - **Built-in `agy` Egress IP & Network Diagnostics (`/ip`, `/net`, topbar globe button, Command Palette)**:
   - Added `src/networkDiag.js` to concurrently inspect proxy configuration (`HTTP(S)_PROXY` / system proxy / `settings.json`), AI/Google split-routing egress IP (`ip` / `loc` / `colo` + GeoIP ASN & city), general overseas comparison channel, direct CN baseline, Google Antigravity backend RTT (`daily-cloudcode-pa.googleapis.com`, `aicode.googleapis.com`, `www.gstatic.com`), active `agy` process external connections, and recent 24h `acp-server-*.log` location rejection records (`Detected location: CN/HK`, `User location is not supported`).

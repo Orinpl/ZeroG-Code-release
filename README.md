@@ -8,26 +8,27 @@
 
 > **免责声明**：本项目为**非官方**社区插件，与 Google 无隶属关系，亦未获其官方背书。文中提及的 “Antigravity” 仅用于说明与 Antigravity CLI（`agy`）的兼容性。
 >
-> 发布仓库：[https://github.com/orinplin99-maker/ZeroG-Code-release](https://github.com/orinplin99-maker/ZeroG-Code-release) · 完整部署指南：[**DEPLOY.md**](DEPLOY.md) · 更新日志：[**CHANGELOG.md**](CHANGELOG.md)
+> 发布仓库：[https://github.com/Orinpl/ZeroG-Code-release](https://github.com/Orinpl/ZeroG-Code-release) · 完整部署指南：[**DEPLOY.md**](DEPLOY.md) · 更新日志：[**CHANGELOG.md**](CHANGELOG.md)
 
 ---
 
-## 最新版本（`v0.7.19`）
+## 最新版本（`v0.7.20`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.19.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinplin99-maker.zerog-code`） | `0.7.19` |
+| `dist/zerog-code-0.7.20.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.20` |
 | `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.7.0` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
 | `remote-relay/` | 零依赖自建 VPS 远程中继服务（`server.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.0.0` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排模块、MCP 服务及解压版 Chrome 拓展 | `2.7.0` |
-| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.19` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.19` |
+| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.20` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.20` |
 
 ---
 
 ## 核心特性
 
+- **按需拉取 `/usage` 配额 & 消除后台自动更新黑框（`v0.7.20`）**：移除开 Tab、登录重连、流式对话 60 秒轮询与回合结束时的全部后台 `agy -p /usage` 自动抓取，改为仅在打开 `/usage` 窗口或手动点击刷新（`⟳`）时按需拉取；并在插件后台调用 `agy` 的子进程环境注入 `AGY_CLI_DISABLE_AUTO_UPDATE=1`，彻底避免 Windows 下周期性弹出自动更新控制台黑框，同时恢复 `Orinpl` Publisher（`orinpl.zerog-code`）。
 - **内置 `agy` 出口 IP 与网络诊断（`/ip` · `/net`）**：一键并发探测代理模式、AI/Google 分流通道出口 IP 与 GeoIP 归属、普通海外对比通道、Google 后端复连 RTT、`agy` 进程活跃外连及近 24h 地区拦截日志，支持错误横幅快捷联动与一键 **`↻ 换连接`**（重启 `agy acp` 重置复用长连接并无感恢复会话）。
 - **Markdown 嵌套列表与回复后后台任务感知**：桌面端与 Mobile PWA 全面支持多级嵌套列表及有序列表编号保持；当回复已输出但后台任务挂起时自动切换显式状态，提供一键 **`定位任务`** 与 **`结束本轮`** 控制，并默认设置非交互子进程环境变量防命令卡死。
 - **`agy` v1.5.18–v1.5.20 深度适配与会话管理增强**：支持 MCP 工具返回预览、跨应用会话过滤、未保存编辑器缓冲区实时读取、`/resume` SQLite FTS5 全文搜索、`/storage` 本地会话磁盘压缩与清理、`/find` 对话内搜索与 `/rewind` 无损回滚重发。
