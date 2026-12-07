@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.7.26
+- **Live Fluctuating EWMA + Short Sliding Window TPS & Real-Time Step Sync (`src/tokenMeter.js`, `src/chatPanel.js`, `media/chat.js`, `media/chat.css`)**:
+  - **Responsive Live Decode Fluctuation**: shortened the live sliding window from `3.5s` to `1.5s` (min span `160ms`) and added **EWMA smoothing (`α = 0.38`)**, paired with a `120ms` leading + **trailing-edge** throttle in `broadcastTpsUpdateForKey` so short replies and segment tails are never dropped and `#tpsBadge` smoothly tracks real-time speed shifts.
+  - **Per-Step Official `transcript.jsonl` Live Sync (`syncLatestOfficialStep`)**: on every `tool_call` and `turnFinished`, tail-reads the newly flushed `PLANNER_RESPONSE` (`output_tokens ÷ stepDuration`) to update `#tpsBadge` and the `60s` Steam chart in real time throughout multi-step thinking/tool loops (idempotent, `<0.2ms` tail read).
+  - **Live Working Indicator States**: added an amber breathing `.is-thinking` state on `#tpsBadge` during thinking/tool pauses (clearly distinguishing active work from idle), tightened decay polling to `400ms`, and sped up `60s` chart redraw cadence to `420ms`.
+
+## 0.7.25
+- **Accurate Decode TPS Without Thought-Summary or TTFT Drag (`src/tokenMeter.js`, `src/chatPanel.js`)**:
+  - Excluded compressed `agent_thought_chunk` summaries (~1/10th of raw thinking tokens) from live decode TPS and minute `activeMs` accumulation so thinking phases no longer pull reported speed down to `5–15 tok/s`.
+  - Switched live `agent_message_chunk` measurement to pure inter-chunk decode rate (chunk 0 marks end of TTFT with `dtMs = 0`; chunks 1..N accumulate exact inter-chunk decode intervals into `liveDecodeMs` and `minBuckets`, eliminating prefill/TTFT dilution while preserving real ~80–110 tok/s streaming speeds).
+  - Updated `recordTurnFinish` to prefer pure measured streaming decode TPS on text replies (falling back to official output ÷ model generation time on tool-only turns), updated `buildSpeed1hSeries` to prefer official `transcript.jsonl` step speeds during heavy tool-calling minutes instead of letting sparse live summaries overwrite them, refreshed `tokenMeterData` after turn completion, and bumped persisted cache key to `zerog.tpsHistoryV3`.
+
+## 0.7.24
+- **Per-Window Independent Token Speed (`tok/s`) & Accurate TPS Measurement (`src/tokenMeter.js`, `src/chatPanel.js`, `media/chat.js`, `media/chat.css`)**:
+  - **Strict Per-Window Isolation**: refactored `LiveTpsTracker` to store per-session/per-tab streaming bursts, 60s tickers, and 1h minute buckets (`zerog.tpsHistoryV2`, automatically dropping stale `V1` cache), and switched `chatPanel.js` from global broadcast to per-window `broadcastTpsUpdateForKey` with seamless `migrateSessionKey` on new tabs and clean resets on session switches.
+  - **Default Per-Window Speed Scope in `/tokenpanel`**: footer `#tpsBadge` always reflects the current window's own speed; `/tokenpanel` speed chart now defaults to **当前窗口** (`speedScope = 'tab'`) with a one-click **当前窗口 | 全部窗口** toggle (`speed1h` vs `speed1hGlobal`, weighted across streams so parallel tabs never double reported speed).
+  - **Fixed `500 tok/s` Inflation**: eliminated the hardcoded `120ms` first-chunk duration on buffered/thought chunks (now uses real step elapsed time and pure decode rate `tokensAfterFirst / spanSec` for continuous streams), tracked `tool_call` / `tool_call_update` pauses so `recordTurnFinish` divides by actual model generation time (`wallTime - toolExecTime`) instead of text-only chunk duration, prevented double-counting `thoughtTokens` when `outputTokens` already includes them, and used the first trailing `GENERIC` event in transcript duration reconstruction.
+
+## 0.7.23
+- **Default Mid-Turn `⚡ Steer` Send Mode (`media/chat.js`, `media/chat.css`, `src/chatPanel.js`, `src/remoteController.js`, `extension.js`, `package.json`, `web-bridge/server.mjs`, `remote-relay/mobile/app.js`)**:
+  - Added setting `agyTabs.busySendMode` (`"steer" | "queue"`, default `"steer"`) and `/steer [on|off|queue]` command with live cross-tab syncing: pressing `Enter` while the agent is still working now immediately injects the message into the running turn (ACP mid-turn steering for local `agy` CLI or Web ReAct steering for Gemini Web) instead of queuing it; press `Alt+Enter` while streaming to temporarily use the alternate mode (queue).
+  - Updated composer visual feedback: displays an amber lightning `⚡` send button (`.send-btn.steering`) when typing mid-turn in Steer mode, renders steered messages immediately in the chat timeline with a `⚡ Steer` badge (`.user-card.is-steer`), and syncs steered messages cleanly between Desktop and ZeroG Remote mobile clients.
+  - Hardened Steer reliability: unified `_buildCliPromptBlocks` so mid-turn CLI Steer carries code selections, unsaved editor buffers, and images; added seamless fallback to normal `_handleSendPrompt` when a turn ends right as Steer is submitted (plus a brief retry for Web Brain startup); and drained pending `task.steerQueue` before marking Web Brain turns `completed` so late mid-turn steers are never dropped.
+
+## 0.7.22
+- **Steam-Style Token Speed & Consumption Trend Dashboard (`/tokenpanel`) + Footer Live TPS (`src/tokenMeter.js`, `src/chatPanel.js`, `media/chat.js`, `media/chat.css`, `extension.js`, `package.json`)**:
+  - **Real-Time Footer TPS Indicator (`#tpsBadge`)**: displays live streaming token generation speed (`tok/s`) right in the bottom composer toolbar with pulsing active indicator, smooth idle decay, tool-pause filtering, and one-click toggle to `/tokenpanel`.
+  - **Steam-Style 1h Token Speed Chart (`/tokenpanel`, `#tokenPanelBtn`, `agyTabs.openTokenPanel`)**: combines a persistent cross-tab `LiveTpsTracker` (CJK/ASCII token estimation + turn-end calibration, saved in `globalState`) with `transcript.jsonl` parallel-step duration reconstruction to render a 60-minute Steam-style bar + smooth peak-curve SVG telemetry chart (`最近 1h` & `实时 60s` views, Current/Peak/Avg/Output KPIs, interactive hover crosshair & HUD tooltip).
+  - **Migrated Token Usage Meter + Multi-Window Consumption Trend Chart**: moved the local `agy` Token Traffic Meter out of `/usage` into `/tokenpanel` (keeping a compact one-click jump card in `/usage`), added the `1h` window (`1h / 5h / 今日 / 7天 / 30天 / 全部`), and added an interactive stacked-bar + trend-curve chart (`总量 / 非缓存 / 输出`) with per-bucket hover breakdown.
+
+## 0.7.21
+- **Restore Zero-Prompt `⚡ Auto` Mode & Add `agyTabs.autoApproveAll` Setting (`src/chatPanel.js`, `media/chat.js`, `extension.js`, `package.json`)**:
+  - Kept `clientAutoApprove = true` when switching to `⚡ Auto` (and on ACP session recovery / `current_mode_update`) even when `agy acp` advertises native sandboxed `auto` mode, eliminating repeated allowlist / outside-sandbox permission popups in Auto tabs (and setting `clientAutoApprove` synchronously before awaiting ACP RPC to prevent parallel-request races).
+  - Added opt-out setting `agyTabs.autoApproveAll` (default `true`) with live configuration syncing (`syncAutoApproveSetting` + `_flushPendingPermissionsAuto`) and accurate mode popover labels (`⚡ Auto (Bypass)` vs `⚡ Auto (Sandboxed)` when set to `false`).
+  - Preferred `allow_once` over `allow_always` when auto-approving or selecting the primary Allow button (`_pickAutoAllowOption`), preventing silent permanent mutations to the user's global allowlist.
+
 ## 0.7.20
 - **On-Demand CLI Quota Fetching & Suppress Background Auto-Updater Console Popup (`src/chatPanel.js`, `src/acpClient.js`, `src/conversationsManager.js`)**:
   - Removed all background automatic `agy -p /usage` polling (tab initialization, auth reconnect, 60s mid-turn timer `_cliQuotaTimer`, and post-turn sync); CLI quota is now fetched **only** when opening the `/usage` panel (when empty or older than 2 minutes) or clicking manual refresh (`⟳`).

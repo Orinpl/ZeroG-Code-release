@@ -983,7 +983,7 @@
     stopIcon.classList.toggle('hidden', !showStop);
     sendOrStopBtn.classList.toggle('stop-mode', showStop);
 
-    const canSteer = streaming && hasText && Boolean(t?.useWebBrain) && !readOnly;
+    const canSteer = streaming && hasText && !readOnly;
     steerBtn.classList.toggle('hidden', !canSteer);
 
     promptInput.disabled = readOnly;

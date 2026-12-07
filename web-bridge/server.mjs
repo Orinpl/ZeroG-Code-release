@@ -4116,6 +4116,36 @@ const server = http.createServer(async (req, res) => {
             } catch (_) {}
           }
 
+          if (!task.isSubagent && Array.isArray(task.steerQueue) && task.steerQueue.length > 0) {
+            const steerRes = drainSteerBlock(task);
+            if (steerRes.count > 0 && steerRes.block) {
+              appendSessionEvent(task.sessionId, 'steer_injected', {
+                requestId: task.requestId,
+                step: task.step + 1,
+                count: steerRes.count,
+              });
+              log(
+                `[WebBrain Harness] 本轮收尾前检测到 ${steerRes.count} 条未消费 Steer，自动续跑处理: requestId=${task.requestId}`
+              );
+              task.accumulatedPrefixText = task.text ? task.text + '\n\n' : '';
+              task.currentStepText = '';
+              task.bestStepText = '';
+              task.step += 1;
+              task.retryAttempt = 0;
+              task.ackAt = 0;
+              task.sentAt = 0;
+              task.activelyGenerating = false;
+              task.currentStepPrompt =
+                steerRes.block +
+                '\n\n请立即按上述用户中途补充/纠偏指令继续处理：如需查证或修改请附 ```json:local-tool 请求块，否则请直接给出更新后的回复。';
+              task.status = 'queued';
+              task.dispatched = false;
+              task.lastProgressAt = Date.now();
+              task.updatedAt = Date.now();
+              return sendJson(res, 200, { ok: true, continuingWithSteer: true });
+            }
+          }
+
           task.status = 'completed';
           task.updatedAt = Date.now();
           return sendJson(res, 200, {
