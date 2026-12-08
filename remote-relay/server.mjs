@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.1.0';
+const RELAY_VERSION = '1.2.0';
 
 // ─── Configuration Loading ───
 function loadJsonIfExists(filePath) {
@@ -173,6 +173,7 @@ function loadOrCreateSessionSecret() {
       const existing = fs.readFileSync(CONFIG.secretFile, 'utf8').trim();
       if (existing.length >= 24) return existing;
     }
+    fs.mkdirSync(path.dirname(CONFIG.secretFile), { recursive: true });
     const fresh = crypto.randomBytes(32).toString('base64url');
     fs.writeFileSync(CONFIG.secretFile, fresh + '\n', { mode: 0o600 });
     return fresh;
@@ -183,14 +184,27 @@ function loadOrCreateSessionSecret() {
 }
 
 const SESSION_SECRET = loadOrCreateSessionSecret();
+/** @type {Map<string, number>} owner -> epochMs before which accountTokens are revoked */
+const ownerRevokedBefore = new Map();
+/** @type {Map<string, number>} sha256(accountToken) -> expiresAt */
+const revokedAccountTokens = new Map();
+
+function computePasswordFingerprint(username, password) {
+  return crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`${username}:${password}`)
+    .digest('hex')
+    .slice(0, 16);
+}
 
 function signAccountToken(username, password) {
-  const now = Date.now();
+  const minIat = (ownerRevokedBefore.get(username) || 0) + 1;
+  const now = Math.max(Date.now(), minIat);
   const payload = {
     u: username,
     iat: now,
     exp: now + CONFIG.accountTokenTtlMs,
-    ph: sha256Hex(password).slice(0, 16),
+    ph: computePasswordFingerprint(username, password),
   };
   const bodyB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(bodyB64).digest('base64url');
@@ -201,6 +215,10 @@ function verifyAccountToken(token) {
   const raw = String(token || '').trim();
   const dot = raw.indexOf('.');
   if (dot <= 0) return { ok: false, error: 'Invalid account token' };
+  const tokenHash = sha256Hex(raw);
+  if (revokedAccountTokens.has(tokenHash)) {
+    return { ok: false, error: 'Device was disconnected by host; please sign in again.' };
+  }
   const bodyB64 = raw.slice(0, dot);
   const sig = raw.slice(dot + 1);
   const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(bodyB64).digest('base64url');
@@ -215,15 +233,19 @@ function verifyAccountToken(token) {
   if (!payload || !payload.u || !payload.exp || Date.now() >= payload.exp) {
     return { ok: false, error: 'Account session expired, please sign in again.' };
   }
+  const revokedBefore = ownerRevokedBefore.get(payload.u) || 0;
+  if (revokedBefore > 0 && Number(payload.iat || 0) <= revokedBefore) {
+    return { ok: false, error: 'Session was revoked by desktop host; please sign in again.' };
+  }
   const users = getUsersMap();
   const currentPass = users.get(payload.u);
   if (!currentPass) {
     return { ok: false, error: 'Account no longer exists or is disabled.' };
   }
-  if (!safeEqual(payload.ph || '', sha256Hex(currentPass).slice(0, 16))) {
+  if (!safeEqual(payload.ph || '', computePasswordFingerprint(payload.u, currentPass))) {
     return { ok: false, error: 'Password was changed; please sign in again.' };
   }
-  return { ok: true, username: payload.u, expiresAt: payload.exp };
+  return { ok: true, username: payload.u, expiresAt: payload.exp, tokenHash };
 }
 
 function listRoomsForOwner(username) {
@@ -500,7 +522,7 @@ const STATIC_FILES = new Map([
   ['/icon.svg', { file: 'icon.svg', mime: 'image/svg+xml; charset=utf-8', isHtml: false }],
 ]);
 
-function serveStatic(res, pathname) {
+function serveStatic(req, res, pathname) {
   const entry = STATIC_FILES.get(pathname);
   if (!entry) return false;
   const fullPath = path.join(MOBILE_DIR, entry.file);
@@ -508,11 +530,20 @@ function serveStatic(res, pathname) {
     sendJson(res, 404, { ok: false, error: 'Mobile asset missing' });
     return true;
   }
+  const st = fs.statSync(fullPath);
+  const etag = `W/"${st.size}-${Math.floor(st.mtimeMs)}"`;
+  if (req.headers['if-none-match'] === etag) {
+    setSecurityHeaders(res, entry.isHtml);
+    res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' });
+    res.end();
+    return true;
+  }
   const buf = fs.readFileSync(fullPath);
   setSecurityHeaders(res, entry.isHtml);
   res.writeHead(200, {
     'Content-Type': entry.mime,
-    'Cache-Control': entry.isHtml ? 'no-cache' : 'public, max-age=300',
+    'Cache-Control': 'no-cache',
+    ETag: etag,
     'Content-Length': buf.length,
   });
   res.end(buf);
@@ -529,7 +560,7 @@ async function handleRequest(req, res) {
   try {
     // 1. Mobile PWA static assets
     if (method === 'GET' && STATIC_FILES.has(pathname)) {
-      serveStatic(res, pathname);
+      serveStatic(req, res, pathname);
       return;
     }
 
@@ -771,7 +802,13 @@ async function handleRequest(req, res) {
       room.pairToken = randToken(24);
       setRoomPairCode(room);
       if (body.kickExisting) {
+        if (room.owner) {
+          ownerRevokedBefore.set(room.owner, Date.now());
+        }
         for (const c of room.clients.values()) {
+          if (c.accountTokenHash) {
+            revokedAccountTokens.set(c.accountTokenHash, c.accountTokenExp || (Date.now() + CONFIG.accountTokenTtlMs));
+          }
           if (c.res && !c.res.writableEnded) {
             writeSse(c.res, 'kicked', { reason: 'token_rotated' });
             try { c.res.end(); } catch (_) {}
@@ -807,6 +844,9 @@ async function handleRequest(req, res) {
       const targetId = String(body.clientId || '').trim();
       for (const [cid, c] of room.clients) {
         if (targetId && cid !== targetId) continue;
+        if (c.accountTokenHash) {
+          revokedAccountTokens.set(c.accountTokenHash, c.accountTokenExp || (Date.now() + CONFIG.accountTokenTtlMs));
+        }
         if (c.res && !c.res.writableEnded) {
           writeSse(c.res, 'kicked', { reason: 'kicked_by_host' });
           try { c.res.end(); } catch (_) {}
@@ -865,6 +905,10 @@ async function handleRequest(req, res) {
 
     // 9b. Phone Account Rooms List (Bearer accountToken)
     if (method === 'GET' && pathname === '/api/client/account-rooms') {
+      if (!checkRateLimit(`acctrooms:${ip}`, 120, 5 * 60 * 1000)) {
+        sendJson(res, 429, { ok: false, error: '请求过于频繁，请稍后再试。' });
+        return;
+      }
       const token = getBearerToken(req, urlObj);
       const verified = verifyAccountToken(token);
       if (!verified.ok) {
@@ -882,6 +926,10 @@ async function handleRequest(req, res) {
 
     // 9c. Phone Account Attach to Room (Bearer accountToken -> issues live clientToken for that room)
     if (method === 'POST' && pathname === '/api/client/attach-room') {
+      if (!checkRateLimit(`attach:${ip}`, 120, 5 * 60 * 1000)) {
+        sendJson(res, 429, { ok: false, error: '连接请求过于频繁，请稍后再试。' });
+        return;
+      }
       const token = getBearerToken(req, urlObj);
       const verified = verifyAccountToken(token);
       if (!verified.ok) {
@@ -890,6 +938,7 @@ async function handleRequest(req, res) {
       }
       const body = await readJsonBody(req, 32 * 1024);
       const label = String(body.label || '').trim().slice(0, 48) || parseUserAgentLabel(req.headers['user-agent']);
+      const fullLabel = `${label} (${verified.username})`;
       const requestedRoomId = String(body.roomId || '').trim();
       const owned = listRoomsForOwner(verified.username);
 
@@ -914,23 +963,41 @@ async function handleRequest(req, res) {
         return;
       }
 
-      // Reuse existing client record if phone passes previous clientId owned by this account
+      // Reuse existing client record if phone passes previous clientId owned by this account,
+      // or reuse a stale offline record with the same (accountUser, label) to avoid ghost buildup.
       const prevClientId = String(body.prevClientId || '').trim();
       let client = prevClientId ? room.clients.get(prevClientId) : null;
       if (!client || client.accountUser !== verified.username) {
+        client = null;
+        for (const existing of room.clients.values()) {
+          if (
+            existing.accountUser === verified.username &&
+            existing.label === fullLabel &&
+            (!existing.res || existing.res.writableEnded)
+          ) {
+            client = existing;
+            break;
+          }
+        }
+      }
+      if (!client) {
         const clientId = 'm_' + crypto.randomBytes(6).toString('hex');
         const clientToken = randToken(24);
         client = {
           clientId,
           clientToken,
           accountUser: verified.username,
-          label: `${label} (${verified.username})`,
+          accountTokenHash: verified.tokenHash,
+          accountTokenExp: verified.expiresAt,
+          label: fullLabel,
           connectedAt: Date.now(),
           lastSeenAt: Date.now(),
           res: null,
         };
         room.clients.set(clientId, client);
       } else {
+        client.accountTokenHash = verified.tokenHash;
+        client.accountTokenExp = verified.expiresAt;
         client.lastSeenAt = Date.now();
       }
       notifyHostClientsChanged(room);
@@ -1147,7 +1214,20 @@ async function handleRequest(req, res) {
       }
 
       // Enforce read-only guard on Relay side too (double safety alongside Host check)
-      const READ_ONLY_ALLOWED = new Set(['requestSnapshot', 'selectTab', 'listSessions', 'searchFiles']);
+      const READ_ONLY_ALLOWED = new Set([
+        'requestSnapshot',
+        'selectTab',
+        'listSessions',
+        'searchSessions',
+        'searchFiles',
+        'getUsage',
+        'getTokenMeter',
+        'getNetworkDiag',
+        'getMcp',
+        'getStorageSummary',
+        'listWebConversations',
+        'readFileSnippet',
+      ]);
       if (room.readOnly && !READ_ONLY_ALLOWED.has(command.type)) {
         sendJson(res, 403, { ok: false, error: '当前电脑端设置为「仅查看」模式，不允许远程操作。' });
         return;
@@ -1180,11 +1260,21 @@ setInterval(() => {
   for (const [k, b] of rateBuckets) {
     if (now >= b.resetAt) rateBuckets.delete(k);
   }
+  for (const [th, exp] of revokedAccountTokens) {
+    if (now >= exp) revokedAccountTokens.delete(th);
+  }
   for (const room of rooms.values()) {
     if (room.hostRes) writeSse(room.hostRes, 'ping', { ts: now });
-    for (const c of room.clients.values()) {
-      if (c.res) writeSse(c.res, 'ping', { ts: now });
+    let removedGhost = false;
+    for (const [cid, c] of room.clients) {
+      if (c.res && !c.res.writableEnded) {
+        writeSse(c.res, 'ping', { ts: now });
+      } else if (now - (c.lastSeenAt || c.connectedAt || 0) > 10 * 60 * 1000) {
+        room.clients.delete(cid);
+        removedGhost = true;
+      }
     }
+    if (removedGhost) notifyHostClientsChanged(room);
     if (room.pairCode && now >= room.pairCodeExpiresAt && pairCodeIndex.get(room.pairCode) === room.roomId) {
       pairCodeIndex.delete(room.pairCode);
     }

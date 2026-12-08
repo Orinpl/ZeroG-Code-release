@@ -12,22 +12,24 @@
 
 ---
 
-## 最新版本（`v0.7.26`）
+## 最新版本（`v0.7.28`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.26.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.26` |
+| `dist/zerog-code-0.7.28.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.28` |
 | `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.7.0` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
-| `remote-relay/` | 零依赖自建 VPS 远程中继服务（`server.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.0.0` |
+| `remote-relay/` | 零依赖自建 VPS 远程中继服务（`server.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.2.0` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排模块、MCP 服务及解压版 Chrome 拓展 | `2.7.0` |
-| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.26` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.26` |
+| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.28` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.28` |
 
 ---
 
 ## 核心特性
 
+- **ZeroG Remote 手机端全功能对齐 & Relay v1.2.0 安全加固（`v0.7.28`）**：手机端全面对齐桌面版能力 —— 支持 ACP Elicitation 交互表单、实时偏好同步、运行中 `⚡ Steer` / `⏳ Queue` 智能切换、回复后后台任务挂起感知、`@` 工作区文件附件、每轮无损 `/rewind` & `/fork`、GFM 表格与可点击 `[File:Line]` 代码片段查看器、底部实时 TPS 与 Steam 风格 `/tokenpanel`、`/usage` & 本地存储清理、`/ip` 网络诊断与一键换连接、`/mcp` 管理、FTS5 历史搜索与 27 条斜杠命令；中继端升级 HMAC-SHA256 账号指纹、服务端踢出吊销（`rotate-token` / `kick`）、配对会话隔离、限流与 `ETag` 缓存策略。
+- **`agy` v1.5.22–v1.5.25 ACP 适配 & 内置 Host Bridge MCP（`v0.7.27`）**：完整支持多段 `edit_file` Diff 预览（含权限卡片 `Open Diff`）、原生 ACP `session/fork`、`autoReview` 元数据徽标、`agy usage` 轻量配额查询，以及内置 `zerog-vscode` Host Bridge MCP（可见终端、浏览器、编辑器与通知联动）。
 - **Steam 风格 Token 速率与消耗趋势面板（`/tokenpanel`）+ 底部实时 TPS（`v0.7.22`–`v0.7.26`）**：底部工具栏新增实时解码速率指示器（`#tpsBadge`，支持思考/工具阶段琥珀色呼吸态、`1.5s` 短滑动窗 + EWMA 平滑动态波动及每步 `transcript.jsonl` 实时校准），严格按窗口独立隔离测速并排除思考摘要与 TTFT 稀释；点击直达 `/tokenpanel` 查看 `最近 1h` / `实时 60s`（支持`当前窗口 | 全部窗口`切换）速率曲线与 `1h / 5h / 今日 / 7天 / 30天 / 全部` Token 流量趋势。
 - **默认运行中 `⚡ Steer` 实时纠偏与零弹窗 `⚡ Auto` 模式（`v0.7.21` / `v0.7.23`）**：AI 回复期间按 `Enter` 默认立即注入当前回合（`agyTabs.busySendMode` / `/steer`，`Alt+Enter` 临时切换排队），全面打通本地 `agy` CLI、Gemini Web Brain（含收尾前 `steerQueue` 自动续跑）与 ZeroG Remote 手机端；恢复 `⚡ Auto` 模式零弹窗体验（`agyTabs.autoApproveAll`，自动审批优先 `allow_once`）。
 - **按需拉取 `/usage` 配额 & 消除后台自动更新黑框（`v0.7.20`）**：移除开 Tab、登录重连、流式对话 60 秒轮询与回合结束时的全部后台 `agy -p /usage` 自动抓取，改为仅在打开 `/usage` 窗口或手动点击刷新（`⟳`）时按需拉取；并在插件后台调用 `agy` 的子进程环境注入 `AGY_CLI_DISABLE_AUTO_UPDATE=1`，彻底避免 Windows 下周期性弹出自动更新控制台黑框，同时恢复 `Orinpl` Publisher（`orinpl.zerog-code`）。

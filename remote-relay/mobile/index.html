@@ -125,13 +125,23 @@
       </button>
 
       <div class="topbar-actions">
+        <button id="findBtn" class="icon-btn" type="button" title="对话内搜索 (/find)">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M10.68 11.74a6 6 0 0 1-7.922-8.982 6 6 0 0 1 8.982 7.922l3.04 3.04a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215ZM11.5 7a4.499 4.499 0 1 0-8.997 0A4.499 4.499 0 0 0 11.5 7Z"/>
+          </svg>
+        </button>
+        <button id="toolsBtn" class="icon-btn" type="button" title="仪表盘与快捷工具 (/usage · /tokenpanel · /ip · /mcp)">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M1.75 2.5a.75.75 0 0 0 0 1.5h12.5a.75.75 0 0 0 0-1.5H1.75Zm0 4.75a.75.75 0 0 0 0 1.5h12.5a.75.75 0 0 0 0-1.5H1.75Zm0 4.75a.75.75 0 0 0 0 1.5h12.5a.75.75 0 0 0 0-1.5H1.75Z"/>
+          </svg>
+        </button>
         <button id="newTabBtn" class="icon-btn" type="button" title="在电脑新建标签页">
-          <svg width="17" height="17" viewBox="0 0 16 16" fill="currentColor">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
             <path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2Z"/>
           </svg>
         </button>
         <button id="connBtn" class="icon-btn" type="button" title="连接与设备信息">
-          <svg width="17" height="17" viewBox="0 0 16 16" fill="currentColor">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
             <path d="M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z"/>
             <path fill-rule="evenodd" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1ZM2.5 8a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0Z"/>
           </svg>
@@ -142,6 +152,28 @@
     <!-- Banners -->
     <div id="offlineBanner" class="banner banner-warn hidden">电脑端暂时离线，正在等待重连…</div>
     <div id="readOnlyBanner" class="banner banner-info hidden">当前为「仅查看」模式（可在电脑端切换为完整操控）</div>
+
+    <!-- In-Conversation Search Bar -->
+    <div id="findBar" class="find-bar hidden">
+      <input id="findInput" class="find-input" type="search" placeholder="搜索当前对话内容…" autocomplete="off" />
+      <span id="findCount" class="find-count">0/0</span>
+      <button id="findPrevBtn" class="find-nav-btn" type="button" title="上一处">‹</button>
+      <button id="findNextBtn" class="find-nav-btn" type="button" title="下一处">›</button>
+      <button id="findCloseBtn" class="find-nav-btn" type="button" title="关闭">✕</button>
+    </div>
+
+    <!-- Sticky Pinned Current-Turn Prompt Bar -->
+    <div id="pinnedPromptBar" class="pinned-prompt-bar hidden">
+      <button id="pinnedPromptJump" class="pinned-prompt-main" type="button">
+        <span class="pinned-prompt-badge">提问</span>
+        <span id="pinnedPromptText" class="pinned-prompt-text"></span>
+      </button>
+      <div class="pinned-prompt-nav">
+        <span id="pinnedTurnIdx" class="pinned-turn-idx"></span>
+        <button id="pinnedPrevBtn" class="pinned-nav-btn" type="button" title="上一轮提问">‹</button>
+        <button id="pinnedNextBtn" class="pinned-nav-btn" type="button" title="下一轮提问">›</button>
+      </div>
+    </div>
 
     <!-- Main Scrollable Message Stream -->
     <main id="streamScroll" class="stream-scroll">
@@ -154,9 +186,15 @@
       <div id="messagesList" class="messages-list"></div>
       <div id="planBanner" class="plan-card hidden"></div>
       <div id="workingRow" class="working-row hidden">
-        <span class="spinner"></span>
-        <span id="workingText">Working…</span>
-        <span id="workingTimer" class="working-timer"></span>
+        <div class="working-main">
+          <span class="spinner"></span>
+          <span id="workingText">Working…</span>
+          <span id="workingTimer" class="working-timer"></span>
+        </div>
+        <div id="workingActions" class="working-actions hidden">
+          <button id="workingLocateBtn" class="working-act-btn hidden" type="button">定位任务</button>
+          <button id="workingFinishBtn" class="working-act-btn danger" type="button">结束本轮</button>
+        </div>
       </div>
     </main>
 
@@ -165,9 +203,13 @@
     <!-- Sticky Pending Permissions Tray -->
     <div id="permTray" class="perm-tray hidden"></div>
 
+    <!-- Sticky Pending ACP Elicitation Forms Tray -->
+    <div id="elicitTray" class="elicit-tray hidden"></div>
+
     <!-- Bottom Composer -->
     <footer class="composer">
       <div id="acPopup" class="ac-popup hidden"></div>
+      <div id="attachPreviewBar" class="attach-preview-bar hidden"></div>
       <div id="imagePreviewBar" class="img-preview-bar hidden"></div>
 
       <div class="composer-meta-row">
@@ -180,7 +222,11 @@
           <span id="modeChipLabel">Accept edits</span>
           <span class="pill-caret">▾</span>
         </button>
-        <span id="usageChip" class="usage-chip hidden"></span>
+        <button id="tpsChip" class="meta-pill tps-pill" type="button" title="实时 Token 生成速度 · 点击打开 /tokenpanel">
+          <span class="tps-dot"></span>
+          <span id="tpsChipVal">-- tok/s</span>
+        </button>
+        <button id="usageChip" class="meta-pill usage-pill hidden" type="button" title="上下文占用 · 点击打开 /usage"></button>
       </div>
 
       <div class="composer-input-row">
@@ -196,11 +242,12 @@
           rows="1"
           placeholder="发消息给电脑上的 ZeroG…（支持 @文件 /命令）"
         ></textarea>
-        <button id="steerBtn" class="steer-btn hidden" type="button" title="中途纠偏 (Steer)">⚡</button>
+        <button id="altBusyBtn" class="steer-btn hidden" type="button" title="排队发送 / 中途纠偏">⏳</button>
         <button id="sendOrStopBtn" class="send-btn" type="button" title="发送 / 停止">
           <svg id="sendIcon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
             <path d="M8 2.25a.75.75 0 0 1 .53.22l4.25 4.25a.75.75 0 1 1-1.06 1.06L8.75 4.81v8.44a.75.75 0 0 1-1.5 0V4.81L4.28 7.78a.75.75 0 0 1-1.06-1.06l4.25-4.25A.75.75 0 0 1 8 2.25Z"/>
           </svg>
+          <span id="steerIcon" class="hidden" style="font-size:16px;line-height:1">⚡</span>
           <svg id="stopIcon" class="hidden" width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
             <rect x="3" y="3" width="10" height="10" rx="2"/>
           </svg>
@@ -218,9 +265,19 @@
     <div class="sheet-handle"></div>
     <div class="sheet-header">
       <div id="sheetTitle" class="sheet-title"></div>
-      <button id="sheetCloseBtn" class="sheet-close" type="button">✕</button>
+      <div class="sheet-header-right">
+        <div id="sheetHeaderActions" class="sheet-header-actions"></div>
+        <button id="sheetCloseBtn" class="sheet-close" type="button">✕</button>
+      </div>
     </div>
     <div id="sheetBody" class="sheet-body"></div>
+  </div>
+
+  <!-- Fullscreen Image Lightbox -->
+  <div id="imgLightbox" class="img-lightbox hidden" role="dialog" aria-modal="true">
+    <button id="imgLightboxClose" class="img-lightbox-close" type="button">✕</button>
+    <img id="imgLightboxImg" alt="preview" />
+    <div id="imgLightboxCaption" class="img-lightbox-caption"></div>
   </div>
 
   <script src="/app.js"></script>
