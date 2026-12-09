@@ -103,6 +103,20 @@ server {
 
 ---
 
+## Native Web MCP 网关（v1.3.0+）
+
+`remote-relay v1.3.0` 内置零依赖 **MCP Streamable HTTP (`2025-11-25`) + OAuth 2.0/2.1 PKCE** 网关（`mcpGateway.mjs`），可将任意在线电脑的本地 ZeroG Web Bridge（20 个工作区工具）通过 HTTPS 安全暴露给 `gemini.google.com`（Custom Apps）等外部 AI 客户端，且**绝不在 VPS 落盘任何对话或代码内容**。
+
+- 关键端点：
+  - `/api/health`：返回 `mcpEnabled: true`、`mcpOnlineHostsCount`、`version: "1.3.0"`
+  - `/.well-known/oauth-protected-resource` 与 `/.well-known/oauth-authorization-server`：标准 OAuth 2.0/2.1 发现端点
+  - `/oauth/register`、`/oauth/authorize`（带 CSP `form-action` 与三种凭证授权页）、`/oauth/token`
+  - `/mcp/<hostId>`：每台电脑独立的 Streamable HTTP MCP 入口（支持 OAuth Bearer 与直连 Token）
+- 配置项：`config.json` 中保持 `"trustProxy": true`，如需指定独立的公网 MCP 域名可配置 `"mcpPublicUrl": "https://mcp.yourdomain.com"`（或环境变量 `MCP_PUBLIC_URL`）。Nginx 反向代理需同时透传 `X-Forwarded-Proto $scheme` 与 `X-Forwarded-Host $host` 并关闭 SSE 缓冲。
+- 完整的分步部署方案、AI Agent 自动部署 Skill 与端到端验证脚本（`webmcp_setup.mjs`）见 [`../skills/zerog-code-webmcp-deploy/SKILL.md`](../skills/zerog-code-webmcp-deploy/SKILL.md)。
+
+---
+
 ## 在 VS Code 中使用
 1. 点击 VS Code 底部状态栏的 **`Remote`** 按钮（或聊天顶栏手机图标 / 输入 `/remote` / 命令面板 `ZeroG: Remote Control Panel`）。
 2. 填入你的 VPS 中继地址（例如 `https://remote.yourdomain.com`）和访问密钥 / 账号密码，点击 **测试连通性**。

@@ -12,23 +12,25 @@
 
 ---
 
-## 最新版本（`v0.7.28`）
+## 最新版本（`v0.7.29`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.28.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.28` |
-| `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.7.0` |
+| `dist/zerog-code-0.7.29.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.29` |
+| `dist/zerog-code-chrome-extension-2.8.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.8.0` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
-| `remote-relay/` | 零依赖自建 VPS 远程中继服务（`server.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.2.0` |
-| `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排模块、MCP 服务及解压版 Chrome 拓展 | `2.7.0` |
-| `skills/zerog-code-deploy/` | 自动化部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.28` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.28` |
+| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 网关（`server.mjs`、`mcpGateway.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.3.0` |
+| `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排与 Web MCP 隧道/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.0` |
+| `skills/zerog-code-deploy/` | 全栈基础部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.29` |
+| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与校验 Skill（VPS Relay v1.3.0 + HTTPS + 反向隧道 + Gemini Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.29` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.29` |
 
 ---
 
 ## 核心特性
 
-- **ZeroG Remote 手机端全功能对齐 & Relay v1.2.0 安全加固（`v0.7.28`）**：手机端全面对齐桌面版能力 —— 支持 ACP Elicitation 交互表单、实时偏好同步、运行中 `⚡ Steer` / `⏳ Queue` 智能切换、回复后后台任务挂起感知、`@` 工作区文件附件、每轮无损 `/rewind` & `/fork`、GFM 表格与可点击 `[File:Line]` 代码片段查看器、底部实时 TPS 与 Steam 风格 `/tokenpanel`、`/usage` & 本地存储清理、`/ip` 网络诊断与一键换连接、`/mcp` 管理、FTS5 历史搜索与 27 条斜杠命令；中继端升级 HMAC-SHA256 账号指纹、服务端踢出吊销（`rotate-token` / `kick`）、配对会话隔离、限流与 `ETag` 缓存策略。
+- **Native Web MCP 网关 & Chrome 拓展 v2.8.0 独立后台窗（`v0.7.29`）**：自建 `remote-relay v1.3.0` 内置零依赖 Streamable HTTP (`2025-11-25`) + OAuth 2.0/2.1 PKCE 网关（`mcpGateway.mjs`），配合本地 Web Bridge 出站 SSE+POST 反向隧道，让 `gemini.google.com` 与手机 Gemini App 单轮原生调用本机 20 个工作区工具（全量显式 `ToolAnnotations`、自动写前快照 `.safety/snapshots/`、软删除回收站与审计日志）；支持 `/webmcp` 面板一键管理与 `auto` 降级 ReAct，Chrome 拓展 `v2.8.0` 默认使用独立未聚焦后台窗（不抢焦点）并新增 `skills/zerog-code-webmcp-deploy/` 一键部署与验证 Skill。
+- **精确主机端行级 Diff & ZeroG Remote 手机端全功能对齐（`v0.7.28`）**：手机端全面对齐桌面版能力 —— 支持 ACP Elicitation 交互表单、实时偏好同步、运行中 `⚡ Steer` / `⏳ Queue` 智能切换、回复后后台任务挂起感知、`@` 工作区文件附件、每轮无损 `/rewind` & `/fork`、GFM 表格与可点击 `[File:Line]` 代码片段查看器、底部实时 TPS 与 Steam 风格 `/tokenpanel`、`/usage` & 本地存储清理、`/ip` 网络诊断与一键换连接、`/mcp` 管理、FTS5 历史搜索与 27 条斜杠命令；中继端升级 HMAC-SHA256 账号指纹、服务端踢出吊销（`rotate-token` / `kick`）、配对会话隔离、限流与 `ETag` 缓存策略。
 - **`agy` v1.5.22–v1.5.25 ACP 适配 & 内置 Host Bridge MCP（`v0.7.27`）**：完整支持多段 `edit_file` Diff 预览（含权限卡片 `Open Diff`）、原生 ACP `session/fork`、`autoReview` 元数据徽标、`agy usage` 轻量配额查询，以及内置 `zerog-vscode` Host Bridge MCP（可见终端、浏览器、编辑器与通知联动）。
 - **Steam 风格 Token 速率与消耗趋势面板（`/tokenpanel`）+ 底部实时 TPS（`v0.7.22`–`v0.7.26`）**：底部工具栏新增实时解码速率指示器（`#tpsBadge`，支持思考/工具阶段琥珀色呼吸态、`1.5s` 短滑动窗 + EWMA 平滑动态波动及每步 `transcript.jsonl` 实时校准），严格按窗口独立隔离测速并排除思考摘要与 TTFT 稀释；点击直达 `/tokenpanel` 查看 `最近 1h` / `实时 60s`（支持`当前窗口 | 全部窗口`切换）速率曲线与 `1h / 5h / 今日 / 7天 / 30天 / 全部` Token 流量趋势。
 - **默认运行中 `⚡ Steer` 实时纠偏与零弹窗 `⚡ Auto` 模式（`v0.7.21` / `v0.7.23`）**：AI 回复期间按 `Enter` 默认立即注入当前回合（`agyTabs.busySendMode` / `/steer`，`Alt+Enter` 临时切换排队），全面打通本地 `agy` CLI、Gemini Web Brain（含收尾前 `steerQueue` 自动续跑）与 ZeroG Remote 手机端；恢复 `⚡ Auto` 模式零弹窗体验（`agyTabs.autoApproveAll`，自动审批优先 `allow_once`）。
@@ -81,7 +83,8 @@ powershell -ExecutionPolicy Bypass -File .\skills\zerog-code-deploy\scripts\depl
 
 ### 方式 2：AI Agent 自动部署
 
-将 `skills/zerog-code-deploy/` 复制到 `~/.gemini/config/skills/zerog-code-deploy`（或 `~/.claude/skills/zerog-code-deploy`），然后直接对你的 AI Agent 说 **“部署 ZeroG Code”** 即可自动完成全链路安装与校验。
+- **全栈基础安装**：将 `skills/zerog-code-deploy/` 复制到 `~/.gemini/config/skills/zerog-code-deploy`（或 `~/.claude/skills/zerog-code-deploy`），然后直接对你的 AI Agent 说 **“部署 ZeroG Code”** 即可自动完成全链路安装与校验。
+- **Native Web MCP 网关部署**：将 `skills/zerog-code-webmcp-deploy/` 复制到 `~/.gemini/config/skills/zerog-code-webmcp-deploy`（运行 `deploy.ps1 -InstallSkill` / `deploy.sh --install-skill` 会自动一并安装），然后对 AI 说 **“部署 ZeroG Web MCP”**，按引导完成自建 VPS Relay v1.3.0 + HTTPS + 本机反向隧道 + Gemini Custom App OAuth 绑定与端到端校验。
 
 ### 方式 3：手动离线安装
 

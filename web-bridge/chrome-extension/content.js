@@ -1,3 +1,4 @@
+// ZeroG Code Bridge v2.8.0
 (function () {
   'use strict';
 
@@ -35,11 +36,15 @@
   // 仅当用户显式开启「可信发送」开关后，才允许合成失败时升级 chrome.debugger 并记忆该特征。
   const SEND_PROFILE_KEY = 'agwb_send_profile';
   const TRUSTED_SEND_ENABLED_KEY = 'agwb_allow_trusted_send';
+  const SILENT_BG_KEY = 'agwb_silent_background';
   let allowTrustedSend = false;
+  let silentBackground = true;
   let sendProfile = { preferTrusted: false, strikes: 0, sig: '' };
   let lastSendAttempt = 'synthetic';
   let localEngine = 'local-tool';
   let isBridgeBusy = false;
+  let isHandlingSendCommand = false;
+  let initialModelsDiscovered = false;
   let isManagedByBridge = false; // 仅由 background 标记或收到 EXEC_WEB_COMMAND 的受管页签才会主动发现模型/上报全局状态
   let lastExecutedHash = '';
   let stableCandidateHash = '';
@@ -145,11 +150,24 @@
       .trim();
   }
 
+  const NON_MODEL_BTN_RE =
+    /上传|添加|文件|云端硬盘|工具|麦克风|语音|图片|相册|upload|attach|add\s*file|drive|tools?|mic|voice|photo/i;
+
   function findWebModelSwitcherBtn() {
-    const explicit = document.querySelector(
-      '[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, .bard-mode-switcher-button, button.input-area-switch'
+    const dedicated = document.querySelector(
+      '[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, .bard-mode-switcher-button'
     );
-    if (isVisible(explicit)) return explicit;
+    if (isVisible(dedicated)) return dedicated;
+
+    // input-area-switch 仅在明确不是上传/工具按钮时作为兜底，避免误点「上传文件」菜单
+    const switchBtns = Array.from(document.querySelectorAll('button.input-area-switch'));
+    for (const b of switchBtns) {
+      if (!isVisible(b)) continue;
+      if (b.closest('#agwb-root-panel, .cdk-overlay-container')) continue;
+      const meta = `${b.getAttribute('aria-label') || ''} ${cleanButtonLabel(b.innerText || b.textContent || '')}`.trim();
+      if (!meta || NON_MODEL_BTN_RE.test(meta)) continue;
+      return b;
+    }
 
     const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
     for (const b of candidates) {
@@ -177,7 +195,13 @@
     for (const it of items) {
       const rawText = String(it.innerText || it.textContent || '').trim();
       if (!rawText) continue;
-      if (/思考等级|thinking\s*level|升级|upgrade|管理订阅|manage\s*plan/i.test(rawText)) continue;
+      if (
+        /思考等级|thinking\s*level|升级|upgrade|管理订阅|manage\s*plan|上传文件|从云端硬盘|云端硬盘|导入代码|导入文件|upload\s*file|add\s*from\s*drive|google\s*drive|photos|相册/i.test(
+          rawText
+        )
+      ) {
+        continue;
+      }
 
       const lines = rawText
         .split(/\r?\n/)
@@ -368,6 +392,7 @@
     editor.focus();
     document.execCommand('selectAll', false, null);
     document.execCommand('delete', false, null);
+    if (getEditorPlainText(editor)) editor.innerHTML = '';
     await new Promise((r) => setTimeout(r, 40));
 
     const expectLen = str.replace(/\s+/g, '').length;
@@ -395,7 +420,7 @@
       inserted = document.execCommand('insertText', false, str);
     } catch (_) {}
 
-    if (!inserted || !getEditorPlainText(editor)) {
+    if (!inserted || getEditorPlainText(editor).length < expectLen * 0.9) {
       editor.innerHTML = str
         .split(/\r?\n/)
         .map(
@@ -572,6 +597,8 @@
     }
     const trustedChk = document.getElementById('agwb-trusted');
     if (trustedChk) trustedChk.checked = Boolean(allowTrustedSend);
+    const silentChk = document.getElementById('agwb-silent');
+    if (silentChk) silentChk.checked = Boolean(silentBackground);
     const modeEl = document.getElementById('agwb-sendmode');
     if (modeEl) {
       const on = Boolean(allowTrustedSend && sendProfile.preferTrusted);
@@ -582,6 +609,16 @@
           : '已开启可信发送：优先合成点击，失败一次后升级 chrome.debugger')
         : '可信发送已关闭（默认）：仅使用普通合成点击，不调用 chrome.debugger';
     }
+  }
+
+  function setSilentBackgroundEnabled(enabled) {
+    silentBackground = Boolean(enabled);
+    updatePanelMeta();
+    try {
+      if (chrome?.storage?.local) {
+        chrome.storage.local.set({ [SILENT_BG_KEY]: silentBackground });
+      }
+    } catch (_) {}
   }
 
   function setTrustedSendEnabled(enabled) {
@@ -611,8 +648,9 @@
   function loadSendProfile() {
     try {
       if (!chrome?.storage?.local) return;
-      chrome.storage.local.get([SEND_PROFILE_KEY, TRUSTED_SEND_ENABLED_KEY], (res) => {
+      chrome.storage.local.get([SEND_PROFILE_KEY, TRUSTED_SEND_ENABLED_KEY, SILENT_BG_KEY], (res) => {
         allowTrustedSend = Boolean(res && res[TRUSTED_SEND_ENABLED_KEY] === true);
+        silentBackground = !res || res[SILENT_BG_KEY] !== false;
         const saved = res && res[SEND_PROFILE_KEY];
         const sig = currentComposerSig();
         if (allowTrustedSend && saved && sig && saved.sig === sig) {
@@ -628,13 +666,21 @@
       });
       if (chrome.storage.onChanged) {
         chrome.storage.onChanged.addListener((changes, area) => {
-          if (area !== 'local' || !changes[TRUSTED_SEND_ENABLED_KEY]) return;
-          allowTrustedSend = changes[TRUSTED_SEND_ENABLED_KEY].newValue === true;
-          if (!allowTrustedSend) {
-            sendProfile.preferTrusted = false;
-            sendProfile.strikes = 0;
+          if (area !== 'local') return;
+          let dirty = false;
+          if (changes[TRUSTED_SEND_ENABLED_KEY]) {
+            allowTrustedSend = changes[TRUSTED_SEND_ENABLED_KEY].newValue === true;
+            if (!allowTrustedSend) {
+              sendProfile.preferTrusted = false;
+              sendProfile.strikes = 0;
+            }
+            dirty = true;
           }
-          updatePanelMeta();
+          if (changes[SILENT_BG_KEY]) {
+            silentBackground = changes[SILENT_BG_KEY].newValue !== false;
+            dirty = true;
+          }
+          if (dirty) updatePanelMeta();
         });
       }
     } catch (_) {}
@@ -1011,21 +1057,24 @@
   ].join('');
 
   box.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
       <div style="font-weight:600;display:flex;align-items:center;gap:6px;">
         <span id="agwb-dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#71717a;"></span>
         <span id="agwb-ver">ZeroG Code Bridge</span>
         <span id="agwb-sendmode" style="color:#f59e0b;font-size:11px;font-weight:500;"></span>
         <span id="agwb-webmodel" style="color:#38bdf8;font-size:11px;font-weight:500;"></span>
       </div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <label style="cursor:pointer;display:flex;align-items:center;gap:3px;color:#f59e0b;" title="默认关闭以降低风控暴露；仅当新版 Gemini 忽略普通点击无法发送时勾选（发送瞬间会短暂调用 chrome.debugger）">
-          <input type="checkbox" id="agwb-trusted" style="margin:0;"> 可信发送
-        </label>
-        <label style="cursor:pointer;display:flex;align-items:center;gap:3px;color:#a1a1aa;" title="仅纯网页对话时勾选；使用 VS Code 插件时保持关闭">
-          <input type="checkbox" id="agwb-auto" style="margin:0;"> 自闭环
-        </label>
-      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;font-size:11px;">
+      <label style="cursor:pointer;display:flex;align-items:center;gap:3px;color:#38bdf8;" title="默认开启：受管 Gemini 页签在独立未聚焦小窗口中打开并保持窗口内激活，不打扰主浏览器标签栏、不抢 VS Code 焦点，发完自动关闭">
+        <input type="checkbox" id="agwb-silent" style="margin:0;"> 独立后台窗
+      </label>
+      <label style="cursor:pointer;display:flex;align-items:center;gap:3px;color:#f59e0b;" title="默认关闭以降低风控暴露；仅当新版 Gemini 忽略普通点击无法发送时勾选（发送瞬间会短暂调用 chrome.debugger）">
+        <input type="checkbox" id="agwb-trusted" style="margin:0;"> 可信发送
+      </label>
+      <label style="cursor:pointer;display:flex;align-items:center;gap:3px;color:#a1a1aa;" title="仅纯网页对话时勾选；使用 VS Code 插件时保持关闭">
+        <input type="checkbox" id="agwb-auto" style="margin:0;"> 自闭环
+      </label>
     </div>
     <div id="agwb-status" style="color:#a1a1aa;background:#27272a;padding:5px 8px;border-radius:6px;margin-bottom:8px;min-height:18px;word-break:break-all;max-height:72px;overflow:auto;">
       正在连接本地 Bridge (127.0.0.1:18765)...
@@ -1050,11 +1099,15 @@
   const statusEl = box.querySelector('#agwb-status');
   const autoChk = box.querySelector('#agwb-auto');
   const trustedChk = box.querySelector('#agwb-trusted');
+  const silentChk = box.querySelector('#agwb-silent');
   const engineBtn = box.querySelector('#agwb-btn-engine');
 
   autoChk.onchange = () => { autoLoop = autoChk.checked; };
   if (trustedChk) {
     trustedChk.onchange = () => { setTrustedSendEnabled(trustedChk.checked); };
+  }
+  if (silentChk) {
+    silentChk.onchange = () => { setSilentBackgroundEnabled(silentChk.checked); };
   }
   engineBtn.onclick = () => {
     localEngine = localEngine === 'local-tool' ? 'agy' : 'local-tool';
@@ -1262,6 +1315,31 @@
       }
     }
 
+    const mcpHolding = Boolean(st.mcpInFlight || now < (st.mcpHoldUntil || 0));
+    if (mcpHolding) {
+      st.stableTicks = 0;
+      st.lastChangeAt = now;
+      if (now - (st.lastHeartbeatAt || st.startedAt) > 6000) {
+        st.lastHeartbeatAt = now;
+        statusEl.textContent = `🔌 原生 MCP 工具执行中 (${st.mcpToolCount || 1} 次 · ${Math.round((now - st.startedAt) / 1000)}s)...`;
+        bridgeRequest('POST', '/browser/report', {
+          requestId: st.reqId,
+          step: st.step,
+          status: 'streaming',
+          activelyGenerating: true,
+          text: currentText || st.lastReportedText || '',
+          thoughts: currentThoughts || st.lastReportedThoughts || '',
+        })
+          .then((d) => {
+            if (activeWatchState && activeWatchState.reqId === st.reqId && d) {
+              if (typeof d.mcpInFlight === 'boolean') activeWatchState.mcpInFlight = d.mcpInFlight;
+              if (Number(d.mcpHoldUntil)) activeWatchState.mcpHoldUntil = Math.max(activeWatchState.mcpHoldUntil || 0, Number(d.mcpHoldUntil));
+            }
+          })
+          .catch(() => {});
+      }
+    }
+
     if (
       (currentText && currentText !== st.lastReportedText) ||
       (currentThoughts && currentThoughts !== st.lastReportedThoughts)
@@ -1280,8 +1358,15 @@
         thoughts: currentThoughts,
         webChatUrl: window.location.href,
         currentModelLabel: getWebModelCurrentLabel(),
-      }).catch(() => {});
-    } else if (st.hasStarted && !streaming && currentText) {
+      })
+        .then((d) => {
+          if (activeWatchState && activeWatchState.reqId === st.reqId && d) {
+            if (typeof d.mcpInFlight === 'boolean') activeWatchState.mcpInFlight = d.mcpInFlight;
+            if (Number(d.mcpHoldUntil)) activeWatchState.mcpHoldUntil = Math.max(activeWatchState.mcpHoldUntil || 0, Number(d.mcpHoldUntil));
+          }
+        })
+        .catch(() => {});
+    } else if (!mcpHolding && st.hasStarted && !streaming && currentText) {
       st.stableTicks++;
       // 停止按钮消失后再稳定一会儿；代码块围栏没闭合说明还没输出完，继续等（最多 20s 兜底）
       const quietMs = now - (st.lastChangeAt || st.startedAt);
@@ -1290,6 +1375,7 @@
         const reqId = st.reqId;
         const step = st.step;
         const bestText = st.bestText || '';
+        const savedSt = st;
         completedReqIds.add(st.cmdKey);
         activeWatchState = null;
         const finalNodes = getModelResponseNodes();
@@ -1297,7 +1383,7 @@
         (async () => {
           const copiedMd = await withTimeout(extractResponseViaCopyButton(respNode, currentText), 4000, '');
           const finalText = copiedMd || currentText;
-          const excludeSid = st.baselineChatId ? '' : st.baselineSidebarChatId || '';
+          const excludeSid = savedSt.baselineChatId ? '' : savedSt.baselineSidebarChatId || '';
           const finalChatUrl = await waitForConversationUrl(2200, excludeSid);
           const isTransientErrReply = isCannedOrTransientErrorReply(finalText);
           statusEl.textContent = isTransientErrReply
@@ -1315,6 +1401,18 @@
             currentModelLabel: getWebModelCurrentLabel(),
             limitNotice: detectUsageLimitNotice(respNode),
           });
+          if (rep.ok && rep.data?.holdForMcp) {
+            // 服务端正在执行原生 MCP 工具：撤销本次完成判定，恢复监听等待 Gemini 继续输出
+            completedReqIds.delete(savedSt.cmdKey);
+            savedSt.mcpInFlight = Boolean(rep.data.mcpInFlight);
+            savedSt.mcpHoldUntil = Math.max(Date.now() + 12000, Number(rep.data.mcpHoldUntil || 0));
+            savedSt.stableTicks = 0;
+            savedSt.lastChangeAt = Date.now();
+            activeWatchState = savedSt;
+            statusEl.textContent = '🔌 MCP 工具刚返回结果，等待 Gemini 继续生成...';
+            dotEl.style.background = '#38bdf8';
+            return;
+          }
           if (!rep.ok) {
             statusEl.textContent = '❌ 回复已生成，但回传本地 Bridge 失败（请确认 start-bridge.ps1 在运行）';
           } else if (
@@ -1331,7 +1429,7 @@
           }
         })();
       }
-    } else if (st.hasStarted && !streaming && !thinking && !currentText) {
+    } else if (!mcpHolding && st.hasStarted && !streaming && !thinking && !currentText) {
       st.stableTicks++;
       const quietMs = now - (st.lastChangeAt || st.startedAt);
       // 留足 15s 缓冲避开深度思考结束到正文首字渲染的切换间隙；只读取本轮新增节点正文，绝不误读上一轮旧回复或内部思维链
@@ -1765,69 +1863,82 @@
 
     if (cmd.action === 'send' && cmd.requestId) {
       isManagedByBridge = true;
-      const reqId = cmd.requestId;
-      const step = typeof cmd.step === 'number' ? cmd.step : 0;
-      // 先确认收到，服务端据此判断「浏览器接到了任务」，否则 45s 后会重新派发
-      bridgeRequest('POST', '/browser/report', { requestId: reqId, step, status: 'accepted' }).catch(() => {});
+      isHandlingSendCommand = true;
+      initialModelsDiscovered = true; // 正在发消息时禁止 2.6s 探测定时器竞态点开菜单
+      try {
+        const reqId = cmd.requestId;
+        const step = typeof cmd.step === 'number' ? cmd.step : 0;
+        // 先确认收到，服务端据此判断「浏览器接到了任务」，否则 45s 后会重新派发
+        bridgeRequest('POST', '/browser/report', { requestId: reqId, step, status: 'accepted' }).catch(() => {});
 
-      // 上一条回复还在生成或深度思考时先等它结束，避免把新消息塞进正在流式/思考中的输入框
-      const busyEnd = Date.now() + 90000;
-      while ((isGeminiWebStreaming() || isGeminiThinking(-1)) && Date.now() < busyEnd) {
-        await new Promise((r) => setTimeout(r, 500));
-      }
+        // 上一条回复还在生成或深度思考时先等它结束，避免把新消息塞进正在流式/思考中的输入框
+        const busyEnd = Date.now() + 90000;
+        while ((isGeminiWebStreaming() || isGeminiThinking(-1)) && Date.now() < busyEnd) {
+          await new Promise((r) => setTimeout(r, 500));
+        }
 
-      let waitEditorTries = 0;
-      while (!findGeminiEditor() && waitEditorTries < 40) {
-        waitEditorTries++;
-        await new Promise((r) => setTimeout(r, 250));
-      }
+        let waitEditorTries = 0;
+        while (!findGeminiEditor() && waitEditorTries < 40) {
+          waitEditorTries++;
+          await new Promise((r) => setTimeout(r, 250));
+        }
 
-      if (cmd.webModel || cmd.webEffort) {
-        const info = await applyWebModelAndEffort(cmd.webModel, cmd.webEffort, false);
-        if (info.currentLabel) webModelEl.textContent = `[${info.currentLabel}]`;
-      }
+        if (cmd.webModel || cmd.webEffort) {
+          const info = await applyWebModelAndEffort(cmd.webModel, cmd.webEffort, false);
+          if (info.currentLabel) webModelEl.textContent = `[${info.currentLabel}]`;
+        }
+        if (document.querySelector('.cdk-overlay-backdrop')) {
+          closeAnyOpenOverlay();
+          await new Promise((r) => setTimeout(r, 120));
+        }
 
-      const baselineNodes = getModelResponseNodes();
-      const baselineCount = baselineNodes.length;
-      const baselineLastText =
-        baselineCount > 0 ? extractResponseMarkdown(baselineNodes[baselineCount - 1]) : '';
-      const baselineChatId = extractChatIdFromHref(window.location.href);
-      const baselineSidebarChatId = baselineChatId ? '' : getSelectedSidebarChatId();
+        const baselineNodes = getModelResponseNodes();
+        const baselineCount = baselineNodes.length;
+        const baselineLastText =
+          baselineCount > 0 ? extractResponseMarkdown(baselineNodes[baselineCount - 1]) : '';
+        const baselineChatId = extractChatIdFromHref(window.location.href);
+        const baselineSidebarChatId = baselineChatId ? '' : getSelectedSidebarChatId();
 
-      activeWatchState = {
-        reqId,
-        step,
-        cmdKey,
-        prompt: String(cmd.prompt || ''),
-        resendTried: false,
-        baselineCount,
-        baselineLastText,
-        baselineChatId,
-        baselineSidebarChatId,
-        hasStarted: false,
-        lastReportedText: '',
-        lastReportedThoughts: '',
-        bestText: '',
-        stableTicks: 0,
-        startedAt: Date.now(),
-        lastChangeAt: 0,
-        lastHeartbeatAt: 0,
-        baselineUserCount: countUserQueries(),
-        sent: false,
-      };
-
-      statusEl.textContent = `🌐 正在当前绑定窗口连续对话...`;
-      dotEl.style.background = '#38bdf8';
-
-      const ok = await sendTextToGeminiWeb(cmd.prompt, cmd.images || []);
-      if (!ok) {
-        activeWatchState = null;
-        reportWithRetry({
-          requestId: reqId,
+        activeWatchState = {
+          reqId,
           step,
-          status: 'error',
-          error: '未找到 Gemini 网页输入框，请确认页面已登录',
-        });
+          cmdKey,
+          prompt: String(cmd.prompt || ''),
+          resendTried: false,
+          baselineCount,
+          baselineLastText,
+          baselineChatId,
+          baselineSidebarChatId,
+          hasStarted: false,
+          lastReportedText: '',
+          lastReportedThoughts: '',
+          bestText: '',
+          stableTicks: 0,
+          startedAt: Date.now(),
+          lastChangeAt: 0,
+          lastHeartbeatAt: 0,
+          baselineUserCount: countUserQueries(),
+          sent: false,
+          mcpInFlight: false,
+          mcpHoldUntil: 0,
+          mcpToolCount: 0,
+        };
+
+        statusEl.textContent = `🌐 正在当前绑定窗口连续对话...`;
+        dotEl.style.background = '#38bdf8';
+
+        const ok = await sendTextToGeminiWeb(cmd.prompt, cmd.images || []);
+        if (!ok) {
+          activeWatchState = null;
+          reportWithRetry({
+            requestId: reqId,
+            step,
+            status: 'error',
+            error: '未找到 Gemini 网页输入框，请确认页面已登录',
+          });
+        }
+      } finally {
+        isHandlingSendCommand = false;
       }
     }
   }
@@ -1871,6 +1982,20 @@
       if (msg?.type === 'WEB_TICK') {
         if (typeof msg.managed === 'boolean') {
           isManagedByBridge = msg.managed;
+        }
+        if (activeWatchState && msg.mcpBusyMap && typeof msg.mcpBusyMap === 'object') {
+          const entry = msg.mcpBusyMap[activeWatchState.reqId];
+          if (entry) {
+            activeWatchState.mcpInFlight = Boolean(entry.inFlight);
+            if (Number(entry.holdUntil)) {
+              activeWatchState.mcpHoldUntil = Math.max(activeWatchState.mcpHoldUntil || 0, Number(entry.holdUntil));
+            }
+            if (Number(entry.toolCount)) {
+              activeWatchState.mcpToolCount = Number(entry.toolCount);
+            }
+          } else {
+            activeWatchState.mcpInFlight = false;
+          }
         }
         const curLabel = getWebModelCurrentLabel();
         if (curLabel) webModelEl.textContent = `[${curLabel}]`;
@@ -2056,10 +2181,10 @@
   if (isUsagePage()) startUsageScrape();
 
   // 仅由插件创建的受管 Gemini 页签才在空闲时静默抓取可用模型列表；用户手动打开的新窗口绝不自动点开模型菜单
-  let initialModelsDiscovered = false;
   setTimeout(async () => {
     if (
       initialModelsDiscovered ||
+      isHandlingSendCommand ||
       !isManagedByBridge ||
       isUsagePage() ||
       isBridgeBusy ||

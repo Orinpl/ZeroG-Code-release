@@ -295,13 +295,14 @@ fs.writeFileSync(cfg,JSON.stringify(json,null,2));
   ok "MCP server registered: gemini-web-agent -> $MCP_CFG"
 fi
 
-# ── 6. Optional: install zerog-code-deploy Skill ────────────
+# ── 6. Optional: install ZeroG Code Skills ──────────────────
 if [ "$INSTALL_SKILL" = "1" ]; then
-  SRC_SKILL="$RESOLVED_REPO/skills/zerog-code-deploy"
-  if [ -d "$SRC_SKILL" ]; then
-    TARGETS="$HOME/.gemini/config/skills/zerog-code-deploy"
+  for skill_name in zerog-code-deploy zerog-code-webmcp-deploy; do
+    SRC_SKILL="$RESOLVED_REPO/skills/$skill_name"
+    [ -d "$SRC_SKILL" ] || continue
+    TARGETS="$HOME/.gemini/config/skills/$skill_name"
     [ -d "$HOME/.claude" ] && TARGETS="$TARGETS
-$HOME/.claude/skills/zerog-code-deploy"
+$HOME/.claude/skills/$skill_name"
     while IFS= read -r dst; do
       [ -n "$dst" ] || continue
       mkdir -p "$dst"
@@ -310,7 +311,7 @@ $HOME/.claude/skills/zerog-code-deploy"
     done <<EOF
 $TARGETS
 EOF
-  fi
+  done
 fi
 
 # ── 7. Chrome extension check & agy sign-in verification ────

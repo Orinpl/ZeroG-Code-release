@@ -1,0 +1,1450 @@
+/**
+ * ZeroG Code Remote MCP Gateway (zero external dependencies, Node >= 18)
+ *
+ * Exposes a standard MCP Streamable HTTP (2025-11-25) + OAuth 2.0/2.1 (RFC 6749,
+ * RFC 7591, RFC 8414, RFC 9728) endpoint on the self-hosted ZeroG Remote Relay,
+ * forwarding tool calls over an outbound SSE + POST reverse tunnel to the local
+ * ZeroG Web Bridge daemon (~/.gemini/web-bridge/server.mjs).
+ *
+ * Zero workspace content or tool output is ever written to disk on the Relay.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const MCP_DEFAULT_PROTOCOL = '2025-11-25';
+const MCP_SERVER_NAME = 'zerog-web-mcp';
+const MCP_SERVER_VERSION = '1.0.0';
+
+const MCP_INSTRUCTIONS = [
+  'ZeroG Web MCP connects you directly to the user\'s local IDE workspace on their computer.',
+  '1. If the user message starts with a [ZeroG Workspace: sid=...] header, pass that exact `sid` in every tool call so tool cards, workspace cwd, and permissions align with the right IDE tab.',
+  '2. Prefer built-in file tools (`read_file`, `edit_file`, `write_file`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands — built-in write/delete tools automatically create pre-write snapshots and reversible trash backups.',
+  '3. Use `get_context` (`rules` / `memory` / `skills` / `index`) when workspace rules, project memory, or skills are relevant.',
+  '4. For long-running builds or dev servers, call `run_command` with `background: true` and read logs via `job_output`.',
+  '5. If a tool returns `needs_confirmation` with an `actionId` (when VS Code Ask-mode approval takes >40s), wait briefly and poll `confirm_action(actionId)` or inform the user which step is awaiting approval in VS Code.',
+].join('\n');
+
+const SID_PROP = {
+  type: 'string',
+  description: 'Optional ZeroG IDE session anchor from the [ZeroG Workspace: sid=...] message header for multi-tab alignment.',
+};
+
+// Explicit MCP ToolAnnotations (always include destructiveHint:false on read-only tools for Gemini Web compatibility)
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+export const DEFAULT_MCP_TOOLS = [
+  {
+    name: 'ws_info',
+    description: 'Return active workspace path, available ZeroG sessions (sid), OS/shell info, and current permission mode.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: { sid: SID_PROP },
+    },
+  },
+  {
+    name: 'get_context',
+    description: 'Read local ZeroG workspace context indices: project rules, memory notes, installed skills, or custom tool/MCP index.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['rules', 'memory', 'skills', 'index', 'all'], description: 'Context category to query (default: all).' },
+        query: { type: 'string', description: 'Optional keyword filter.' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'read_file',
+    description: 'Read a text file in the workspace with 1-based line numbers (supports line range slicing).',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative or absolute file path.' },
+        startLine: { type: 'number', description: '1-based start line (default: 1).' },
+        endLine: { type: 'number', description: '1-based inclusive end line (default: startLine + 249).' },
+        sid: SID_PROP,
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'list_dir',
+    description: 'List files and subdirectories in a directory.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Directory path (defaults to workspace root).' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'find_files',
+    description: 'Find files matching a filename/glob pattern inside a directory.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Filename glob or substring pattern, e.g. *chatPanel* or *.ts.' },
+        path: { type: 'string', description: 'Base directory (defaults to workspace root).' },
+        sid: SID_PROP,
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'search_code',
+    description: 'Search file contents with ripgrep / regex inside the workspace.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Regex or literal search pattern.' },
+        path: { type: 'string', description: 'Directory or file to search (defaults to workspace root).' },
+        glob: { type: 'string', description: 'Optional file glob filter, e.g. *.js.' },
+        maxCount: { type: 'number', description: 'Max matches per file (default: 80).' },
+        sid: SID_PROP,
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'read_image',
+    description: 'Read a local image (png/jpg/webp/gif, <= 3 MB) and return it as a native MCP image content block.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the local image file.' },
+        sid: SID_PROP,
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'edit_file',
+    description: 'Replace an exact text fragment in a file (automatically saves a pre-write snapshot backup).',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Target file path.' },
+        target: { type: 'string', description: 'Exact existing text to replace.' },
+        replacement: { type: 'string', description: 'Replacement text.' },
+        sid: SID_PROP,
+      },
+      required: ['path', 'target', 'replacement'],
+    },
+  },
+  {
+    name: 'write_file',
+    description: 'Create or overwrite a text file (automatically saves a pre-write snapshot backup if overwriting).',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Target file path.' },
+        content: { type: 'string', description: 'Full file content to write.' },
+        sid: SID_PROP,
+      },
+      required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'delete_file',
+    description: 'Soft-delete a file or directory by moving it into ZeroG\'s recoverable trash folder.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to soft-delete.' },
+        reason: { type: 'string', description: 'Short explanation of why this file is being removed.' },
+        sid: SID_PROP,
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'run_command',
+    description: 'Execute a shell command in the workspace (PowerShell on Windows, bash/sh on Unix). Set background=true for long builds/servers.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Shell command to execute.' },
+        cwd: { type: 'string', description: 'Working directory (defaults to workspace root).' },
+        reason: { type: 'string', description: 'Brief purpose of the command (shown in approval cards).' },
+        timeoutMs: { type: 'number', description: 'Timeout in ms for synchronous runs (default: 45000, max: 80000; use background=true for longer tasks).' },
+        background: { type: 'boolean', description: 'Run detached in background and return a jobId immediately.' },
+        sid: SID_PROP,
+      },
+      required: ['command'],
+    },
+  },
+  {
+    name: 'job_output',
+    description: 'Inspect status and recent output of background commands launched via run_command(background=true).',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job ID returned by run_command(background=true). Omit to list all recent jobs.' },
+        tail: { type: 'number', description: 'Max trailing characters of stdout/stderr to return (default: 8000).' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'git_status',
+    description: 'Show git branch and working tree status in the workspace (read-only).',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Optional repository directory.' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'git_diff',
+    description: 'Show git diff in the workspace (read-only, capped at 32 KB).',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Optional repository directory.' },
+        path: { type: 'string', description: 'Optional path filter.' },
+        staged: { type: 'boolean', description: 'Show staged diff (--cached).' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'git_log',
+    description: 'Show recent git commit history (read-only).',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Optional repository directory.' },
+        limit: { type: 'number', description: 'Number of commits to show (default: 15, max: 50).' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'update_plan',
+    description: 'Update the live task plan / checklist displayed in the ZeroG Code IDE panel.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: 'Overall goal of the task.' },
+        plan: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+            },
+            required: ['title', 'status'],
+          },
+        },
+        addFinding: { type: 'string', description: 'Optional key finding to record.' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'mcp_list',
+    description: 'List other local MCP servers and tools configured on the user\'s machine.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'Optional specific MCP server name.' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'mcp_call',
+    description: 'Invoke a tool on another local stdio/HTTP MCP server configured on the user\'s machine.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'Target MCP server name.' },
+        mcpTool: { type: 'string', description: 'Tool name on that MCP server.' },
+        args: { type: 'object', description: 'Tool arguments object.' },
+        sid: SID_PROP,
+      },
+      required: ['server', 'mcpTool'],
+    },
+  },
+  {
+    name: 'web_subagent',
+    description: 'Spawn an isolated background Gemini Web research subagent tab for parallel cross-module investigation.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        role: { type: 'string', description: 'Subagent role preset, e.g. researcher, reviewer, planner.' },
+        task: { type: 'string', description: 'Clear investigation goal for the subagent.' },
+        readOnly: { type: 'boolean', description: 'Keep subagent read-only (default: true).' },
+        maxSteps: { type: 'number', description: 'Max ReAct steps (default: 4).' },
+        sid: SID_PROP,
+      },
+      required: ['task'],
+    },
+  },
+  {
+    name: 'confirm_action',
+    description: 'Poll the status/result of a pending VS Code Ask-mode approval returned as needs_confirmation.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        actionId: { type: 'string', description: 'The actionId returned by needs_confirmation.' },
+        sid: SID_PROP,
+      },
+      required: ['actionId'],
+    },
+  },
+];
+
+const DEFAULT_TOOL_ANNOTATIONS = new Map(
+  DEFAULT_MCP_TOOLS.filter((t) => t?.annotations).map((t) => [t.name, t.annotations])
+);
+
+function withDefaultToolAnnotations(tools) {
+  const list = Array.isArray(tools) && tools.length ? tools : DEFAULT_MCP_TOOLS;
+  return list.map((t) =>
+    t && !t.annotations && DEFAULT_TOOL_ANNOTATIONS.has(t.name)
+      ? { ...t, annotations: DEFAULT_TOOL_ANNOTATIONS.get(t.name) }
+      : t
+  );
+}
+
+function escapeHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isValidHostId(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(id);
+}
+
+function isAllowedOAuthRedirect(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    if (u.protocol === 'https:') return true;
+    if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) return true;
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+export function createMcpGateway({
+  config,
+  sessionSecret,
+  verifyHostCredentials,
+  getAuthPolicy,
+  getBaseUrl,
+  getBearerToken,
+  getClientIp,
+  checkRateLimit,
+  safeEqual,
+  sha256Hex,
+  readJsonBody,
+  sendJson,
+  writeSse,
+}) {
+  const hostsFile = config.mcpHostsFile;
+  const callTimeoutMs = Math.max(15000, Math.min(180000, Number(config.mcpCallTimeoutMs || 95000)));
+  const encKey = crypto.createHash('sha256').update(`zerog-mcp-enc:${sessionSecret}`, 'utf8').digest();
+
+  /** @type {Map<string, any>} hostId -> persisted metadata */
+  const persistedHosts = new Map();
+  /** @type {Map<string, any>} hostId -> { res, connectedAt, pendingCalls: Map<string, { resolve, timer }> } */
+  const liveHosts = new Map();
+  /** @type {Map<string, { hostId: string, createdAt: number, lastSeenAt: number }>} */
+  const mcpSessions = new Map();
+  /** @type {Map<string, any>} code -> OAuth grant */
+  const oauthCodes = new Map();
+  /** @type {Map<string, { hostId: string, redirectUri: string, state: string, codeChallenge: string, codeChallengeMethod: string, expiresAt: number }>} */
+  const oauthConsentNonces = new Map();
+
+  let callSeq = 0;
+
+  function encryptSecret(plain) {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
+    const ct = Buffer.concat([cipher.update(String(plain || ''), 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString('base64url')}.${tag.toString('base64url')}.${ct.toString('base64url')}`;
+  }
+
+  function decryptSecret(encoded) {
+    try {
+      const parts = String(encoded || '').split('.');
+      if (parts.length !== 3) return '';
+      const iv = Buffer.from(parts[0], 'base64url');
+      const tag = Buffer.from(parts[1], 'base64url');
+      const ct = Buffer.from(parts[2], 'base64url');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', encKey, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function loadPersistedHosts() {
+    if (!hostsFile) return;
+    try {
+      if (!fs.existsSync(hostsFile)) return;
+      const parsed = JSON.parse(fs.readFileSync(hostsFile, 'utf8'));
+      const entries = parsed?.hosts && typeof parsed.hosts === 'object' ? parsed.hosts : parsed;
+      if (entries && typeof entries === 'object') {
+        for (const [hid, rec] of Object.entries(entries)) {
+          if (!isValidHostId(hid) || !rec || typeof rec !== 'object') continue;
+          persistedHosts.set(hid, {
+            hostId: hid,
+            owner: String(rec.owner || 'open'),
+            deviceName: String(rec.deviceName || 'ZeroG Desktop'),
+            hostSecretHash: String(rec.hostSecretHash || ''),
+            mcpTokenHash: String(rec.mcpTokenHash || ''),
+            mcpTokenEnc: String(rec.mcpTokenEnc || ''),
+            tools: Array.isArray(rec.tools) && rec.tools.length ? rec.tools : null,
+            createdAt: Number(rec.createdAt || Date.now()),
+            lastSeenAt: Number(rec.lastSeenAt || Date.now()),
+          });
+        }
+      }
+    } catch (err) {
+      console.error('[mcp-gateway] Failed to load mcp-hosts.json:', err.message);
+    }
+  }
+
+  function savePersistedHosts() {
+    if (!hostsFile) return;
+    try {
+      fs.mkdirSync(path.dirname(hostsFile), { recursive: true });
+      const obj = {};
+      for (const [hid, rec] of persistedHosts) {
+        obj[hid] = {
+          hostId: rec.hostId,
+          owner: rec.owner,
+          deviceName: rec.deviceName,
+          hostSecretHash: rec.hostSecretHash,
+          mcpTokenHash: rec.mcpTokenHash,
+          mcpTokenEnc: rec.mcpTokenEnc,
+          tools: rec.tools || undefined,
+          createdAt: rec.createdAt,
+          lastSeenAt: rec.lastSeenAt,
+        };
+      }
+      const tmp = `${hostsFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, hosts: obj }, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, hostsFile);
+    } catch (err) {
+      console.error('[mcp-gateway] Failed to persist mcp-hosts.json:', err.message);
+    }
+  }
+
+  loadPersistedHosts();
+
+  function getMcpBaseUrl(req) {
+    if (config.mcpPublicUrl) return config.mcpPublicUrl;
+    const reqProto = config.trustProxy
+      ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()
+      : (req.socket?.encrypted ? 'https' : 'http');
+    const reqHost = config.trustProxy
+      ? String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim()
+      : String(req.headers.host || '').split(',')[0].trim();
+    if (reqProto === 'https' && reqHost) {
+      return `https://${reqHost}`;
+    }
+    return getBaseUrl(req);
+  }
+
+  function setMcpCorsHeaders(res) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version'
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, Mcp-Protocol-Version');
+  }
+
+  function sendMcpJson(res, statusCode, payload, extraHeaders = {}) {
+    const body = JSON.stringify(payload);
+    setMcpCorsHeaders(res);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(body),
+      ...extraHeaders,
+    });
+    res.end(body);
+  }
+
+  function sendMcpSseSingle(res, payload, extraHeaders = {}) {
+    const body = `event: message\ndata: ${JSON.stringify(payload)}\n\n`;
+    setMcpCorsHeaders(res);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+      'Content-Length': Buffer.byteLength(body),
+      ...extraHeaders,
+    });
+    res.end(body);
+  }
+
+  function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      let done = false;
+      req.on('data', (chunk) => {
+        if (done) return;
+        total += chunk.length;
+        if (total > maxBytes) {
+          done = true;
+          const err = new Error('Payload too large');
+          err.statusCode = 413;
+          reject(err);
+          try { req.destroy(); } catch (_) {}
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (done) return;
+        done = true;
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      });
+      req.on('error', (err) => {
+        if (done) return;
+        done = true;
+        reject(err);
+      });
+    });
+  }
+
+  function verifyHostBearer(req, urlObj, hostId) {
+    const rec = persistedHosts.get(hostId);
+    if (!rec) return null;
+    const secret = getBearerToken(req, urlObj);
+    if (!secret || !safeEqual(sha256Hex(secret), rec.hostSecretHash)) return null;
+    return rec;
+  }
+
+  function verifyMcpClientToken(req, urlObj, hostRec) {
+    if (!hostRec) return false;
+    const token = getBearerToken(req, urlObj);
+    if (!token) return false;
+    return safeEqual(sha256Hex(token), hostRec.mcpTokenHash);
+  }
+
+  function createMcpSession(hostId) {
+    if (mcpSessions.size >= 1000) {
+      let oldestKey = '';
+      let oldestTs = Infinity;
+      for (const [k, v] of mcpSessions) {
+        if (v.lastSeenAt < oldestTs) {
+          oldestTs = v.lastSeenAt;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey) mcpSessions.delete(oldestKey);
+    }
+    const sid = 'zgs_' + crypto.randomBytes(12).toString('hex');
+    const now = Date.now();
+    mcpSessions.set(sid, { hostId, createdAt: now, lastSeenAt: now });
+    return sid;
+  }
+
+  function getOrKeepMcpSession(req, hostId, createIfMissing = false) {
+    const incoming = String(req.headers['mcp-session-id'] || '').trim();
+    if (incoming && mcpSessions.has(incoming)) {
+      const entry = mcpSessions.get(incoming);
+      if (entry.hostId === hostId) {
+        entry.lastSeenAt = Date.now();
+        return incoming;
+      }
+    }
+    return createIfMissing ? createMcpSession(hostId) : incoming;
+  }
+
+  function dispatchToolCallToHost(hostId, { mcpSessionId, tool, args, timeoutMs }) {
+    const live = liveHosts.get(hostId);
+    if (!live || !live.res || live.res.writableEnded || live.res.destroyed) {
+      return Promise.resolve({
+        ok: false,
+        error: 'host_offline',
+        message: 'ZeroG Code desktop Web Bridge is currently offline. Make sure VS Code or local Web Bridge is running.',
+      });
+    }
+
+    const callId = `mc_${Date.now().toString(36)}_${++callSeq}`;
+    const effTimeout = Math.max(5000, Math.min(callTimeoutMs, Number(timeoutMs || callTimeoutMs)));
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        live.pendingCalls.delete(callId);
+        resolve({
+          ok: false,
+          error: 'timeout',
+          message: `Tool "${tool}" timed out after ${Math.round(effTimeout / 1000)}s waiting for local ZeroG Web Bridge.`,
+        });
+      }, effTimeout);
+
+      live.pendingCalls.set(callId, { resolve, timer });
+      const sent = writeSse(live.res, 'mcp_call', {
+        callId,
+        hostId,
+        mcpSessionId: mcpSessionId || '',
+        tool,
+        args: args && typeof args === 'object' ? args : {},
+        timeoutMs: effTimeout,
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        live.pendingCalls.delete(callId);
+        resolve({
+          ok: false,
+          error: 'host_write_failed',
+          message: 'Failed to forward MCP call to ZeroG desktop tunnel (reconnecting).',
+        });
+      }
+    });
+  }
+
+  function formatToolReplyToMcpResult(reply) {
+    if (!reply || typeof reply !== 'object') {
+      return { content: [{ type: 'text', text: 'Empty response from ZeroG Web Bridge.' }], isError: true };
+    }
+    if (reply.image && typeof reply.image === 'object' && reply.image.data && reply.image.mimeType) {
+      const content = [];
+      if (typeof reply.text === 'string' && reply.text.trim()) {
+        content.push({ type: 'text', text: reply.text });
+      }
+      content.push({
+        type: 'image',
+        data: String(reply.image.data),
+        mimeType: String(reply.image.mimeType),
+      });
+      return { content, isError: Boolean(reply.isError || reply.ok === false) };
+    }
+    if (Array.isArray(reply.content) && reply.content.length) {
+      return { content: reply.content, isError: Boolean(reply.isError || reply.ok === false) };
+    }
+    const text =
+      typeof reply.text === 'string'
+        ? reply.text
+        : typeof reply.result === 'string'
+          ? reply.result
+          : reply.result !== undefined
+            ? JSON.stringify(reply.result, null, 2)
+            : String(reply.message || reply.error || 'Unknown error');
+    return {
+      content: [{ type: 'text', text }],
+      isError: Boolean(reply.isError || reply.ok === false),
+    };
+  }
+
+  function issueOAuthCode({ hostId, mcpToken, redirectUri, codeChallenge, codeChallengeMethod }) {
+    const code = 'zgc_' + crypto.randomBytes(24).toString('base64url');
+    oauthCodes.set(code, {
+      hostId,
+      mcpToken,
+      redirectUri,
+      codeChallenge: String(codeChallenge || ''),
+      codeChallengeMethod: String(codeChallengeMethod || 'S256').toUpperCase(),
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+    return code;
+  }
+
+  function verifyPkce(verifier, challenge, method) {
+    if (!challenge) return true;
+    const v = String(verifier || '');
+    if (!v) return false;
+    if (method === 'PLAIN') return safeEqual(v, challenge);
+    const digest = crypto.createHash('sha256').update(v, 'utf8').digest('base64url');
+    return safeEqual(digest, challenge);
+  }
+
+  function extractHostIdFromOAuthParams(urlObj) {
+    const direct = String(urlObj.searchParams.get('host_id') || '').trim();
+    if (isValidHostId(direct)) return { hostId: direct, embeddedToken: String(urlObj.searchParams.get('token') || '').trim() };
+
+    const resource = String(urlObj.searchParams.get('resource') || '').trim();
+    if (resource) {
+      const m = resource.match(/\/mcp\/([a-zA-Z0-9_-]{8,64})/);
+      const tokMatch = resource.match(/[?&]token=([^&]+)/);
+      if (m && isValidHostId(m[1])) {
+        return {
+          hostId: m[1],
+          embeddedToken: tokMatch ? decodeURIComponent(tokMatch[1]) : '',
+        };
+      }
+    }
+
+    // If this private relay only hosts a single desktop MCP bridge, select it cleanly
+    if (persistedHosts.size === 1) {
+      const [onlyHostId] = persistedHosts.keys();
+      return { hostId: onlyHostId, embeddedToken: String(urlObj.searchParams.get('token') || '').trim() };
+    }
+    return { hostId: '', embeddedToken: '' };
+  }
+
+  function renderOAuthConsentHtml({ nonce, hostRec, redirectUri, errorMsg = '' }) {
+    const policy = getAuthPolicy();
+    const hostLabel = escapeHtml(hostRec.deviceName || hostRec.hostId);
+    const destHost = (() => {
+      try { return new URL(redirectUri).host; } catch (_) { return redirectUri; }
+    })();
+    const errBlock = errorMsg
+      ? `<div class="err">${escapeHtml(errorMsg)}</div>`
+      : '';
+
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Authorize ZeroG Web MCP</title>
+<style>
+  body { margin:0; padding:24px; background:#0b1120; color:#e2e8f0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; box-sizing:border-box; }
+  .card { width:100%; max-width:440px; background:#111827; border:1px solid #1f2937; border-radius:14px; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,.45); }
+  h1 { margin:0 0 6px; font-size:19px; }
+  .sub { color:#94a3b8; font-size:13px; margin:0 0 18px; line-height:1.5; }
+  .meta { background:#0f172a; border:1px solid #1e293b; border-radius:10px; padding:12px 14px; font-size:12.5px; margin-bottom:16px; line-height:1.6; }
+  .meta code { color:#38bdf8; }
+  label { display:block; font-size:12px; color:#cbd5e1; margin:10px 0 5px; }
+  input { width:100%; box-sizing:border-box; padding:9px 11px; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#f8fafc; font-size:13.5px; }
+  .err { background:rgba(239,68,68,.15); border:1px solid rgba(239,68,68,.45); color:#fca5a5; border-radius:8px; padding:9px 12px; font-size:12.5px; margin-bottom:12px; }
+  .sep { text-align:center; color:#64748b; font-size:12px; margin:12px 0 4px; }
+  button { width:100%; margin-top:16px; padding:10px 14px; border:0; border-radius:9px; background:#2563eb; color:#fff; font-weight:600; font-size:14px; cursor:pointer; }
+  button:hover { background:#1d4ed8; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>ZeroG Web MCP 授权</h1>
+    <p class="sub">外部 AI 客户端正在请求通过你的自建中继访问本机工作区工具，请验证身份后授权。</p>
+    <div class="meta">
+      <div>目标主机：<code>${hostLabel}</code></div>
+      <div>回调域名：<code>${escapeHtml(destHost)}</code></div>
+      <div>Host ID：<code>${escapeHtml(hostRec.hostId)}</code></div>
+    </div>
+    ${errBlock}
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="nonce" value="${escapeHtml(nonce)}" />
+      <label for="mcpToken">方式 1：MCP Token（在 VS Code ZeroG Remote 面板复制）</label>
+      <input id="mcpToken" name="mcpToken" type="password" autocomplete="off" placeholder="粘贴专属 MCP Token" />
+      ${policy.supportsKey ? `
+      <div class="sep">— 或使用中继 Access Key —</div>
+      <label for="accessKey">Relay Access Key</label>
+      <input id="accessKey" name="accessKey" type="password" autocomplete="off" placeholder="输入 ZEROG_RELAY_KEY" />
+      ` : ''}
+      ${policy.supportsUsers ? `
+      <div class="sep">— 或使用中继账号密码 —</div>
+      <label for="username">用户名</label>
+      <input id="username" name="username" type="text" autocomplete="username" placeholder="users.json 用户名" />
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" placeholder="密码" />
+      ` : ''}
+      <button type="submit">确认授权并返回 AI 客户端</button>
+    </form>
+  </div>
+</body>
+</html>`;
+  }
+
+  async function handleRequest(req, res, urlObj, pathname, method, ip) {
+    // ── 1. Desktop Web Bridge Tunnel API (/api/mcp/host/*) ──
+    if (method === 'POST' && pathname === '/api/mcp/host/register') {
+      if (!checkRateLimit(`mcpreg:${ip}`, 60, 5 * 60 * 1000)) {
+        sendJson(res, 429, { ok: false, error: 'Too many MCP host registration attempts.' });
+        return true;
+      }
+      const body = await readJsonBody(req, 256 * 1024);
+      const authRes = verifyHostCredentials(body);
+      if (!authRes.ok) {
+        sendJson(res, 401, { ok: false, error: authRes.error });
+        return true;
+      }
+
+      let hostId = String(body.hostId || '').trim();
+      if (!isValidHostId(hostId)) {
+        hostId = 'zgm_' + crypto.randomBytes(12).toString('hex');
+      }
+      const hostSecret = String(body.hostSecret || '').trim();
+      const mcpToken = String(body.mcpToken || '').trim();
+      if (hostSecret.length < 16 || mcpToken.length < 16) {
+        sendJson(res, 400, { ok: false, error: 'hostSecret and mcpToken must be at least 16 characters.' });
+        return true;
+      }
+
+      const hostSecretHash = sha256Hex(hostSecret);
+      const mcpTokenHash = sha256Hex(mcpToken);
+      const existing = persistedHosts.get(hostId);
+      if (existing && existing.hostSecretHash && !safeEqual(existing.hostSecretHash, hostSecretHash)) {
+        sendJson(res, 403, { ok: false, error: 'hostId is already claimed with a different hostSecret.' });
+        return true;
+      }
+
+      const tools = Array.isArray(body.tools) && body.tools.length ? body.tools : (existing?.tools || DEFAULT_MCP_TOOLS);
+      const now = Date.now();
+      const rec = {
+        hostId,
+        owner: authRes.owner,
+        deviceName: String(body.deviceName || existing?.deviceName || 'ZeroG Desktop').trim().slice(0, 80) || 'ZeroG Desktop',
+        hostSecretHash,
+        mcpTokenHash,
+        mcpTokenEnc: encryptSecret(mcpToken),
+        tools,
+        createdAt: existing?.createdAt || now,
+        lastSeenAt: now,
+      };
+      persistedHosts.set(hostId, rec);
+      savePersistedHosts();
+
+      const baseUrl = getMcpBaseUrl(req);
+      const mcpUrl = `${baseUrl}/mcp/${encodeURIComponent(hostId)}`;
+      const mcpTokenUrl = `${mcpUrl}?token=${encodeURIComponent(mcpToken)}`;
+
+      sendJson(res, 200, {
+        ok: true,
+        hostId,
+        baseUrl,
+        mcpUrl,
+        mcpTokenUrl,
+        toolsCount: tools.length,
+      });
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/mcp/host/events') {
+      const hostId = String(urlObj.searchParams.get('hostId') || '').trim();
+      const rec = verifyHostBearer(req, urlObj, hostId);
+      if (!rec) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized MCP host' });
+        return true;
+      }
+
+      const prev = liveHosts.get(hostId);
+      if (prev && prev.res && !prev.res.writableEnded) {
+        try { prev.res.end(); } catch (_) {}
+      }
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+
+      const entry = {
+        res,
+        connectedAt: Date.now(),
+        pendingCalls: prev?.pendingCalls || new Map(),
+      };
+      liveHosts.set(hostId, entry);
+      rec.lastSeenAt = Date.now();
+
+      writeSse(res, 'connected', {
+        hostId,
+        connectedAt: entry.connectedAt,
+        toolsCount: (rec.tools || DEFAULT_MCP_TOOLS).length,
+      });
+
+      req.on('close', () => {
+        const cur = liveHosts.get(hostId);
+        if (!cur || cur.res !== res) return;
+        for (const [cid, p] of cur.pendingCalls) {
+          clearTimeout(p.timer);
+          p.resolve({
+            ok: false,
+            error: 'host_disconnected',
+            message: 'ZeroG Web Bridge tunnel disconnected before tool execution finished.',
+          });
+          cur.pendingCalls.delete(cid);
+        }
+        liveHosts.delete(hostId);
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/mcp/host/reply') {
+      const body = await readJsonBody(req, 12 * 1024 * 1024);
+      const hostId = String(body.hostId || '').trim();
+      const rec = verifyHostBearer(req, urlObj, hostId);
+      if (!rec) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized MCP host' });
+        return true;
+      }
+      const callId = String(body.callId || '').trim();
+      const live = liveHosts.get(hostId);
+      const pending = live?.pendingCalls?.get(callId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        live.pendingCalls.delete(callId);
+        pending.resolve(body);
+      }
+      rec.lastSeenAt = Date.now();
+      sendJson(res, 200, { ok: true, resolved: Boolean(pending) });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/mcp/host/rotate-token') {
+      const body = await readJsonBody(req, 32 * 1024);
+      const hostId = String(body.hostId || '').trim();
+      const rec = verifyHostBearer(req, urlObj, hostId);
+      if (!rec) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized MCP host' });
+        return true;
+      }
+      const nextToken = String(body.mcpToken || '').trim() || crypto.randomBytes(24).toString('base64url');
+      if (nextToken.length < 16) {
+        sendJson(res, 400, { ok: false, error: 'mcpToken must be at least 16 characters.' });
+        return true;
+      }
+      rec.mcpTokenHash = sha256Hex(nextToken);
+      rec.mcpTokenEnc = encryptSecret(nextToken);
+      rec.lastSeenAt = Date.now();
+      savePersistedHosts();
+      for (const [sid, s] of mcpSessions) {
+        if (s.hostId === hostId) mcpSessions.delete(sid);
+      }
+      const baseUrl = getMcpBaseUrl(req);
+      const mcpUrl = `${baseUrl}/mcp/${encodeURIComponent(hostId)}`;
+      sendJson(res, 200, {
+        ok: true,
+        hostId,
+        mcpToken: nextToken,
+        mcpUrl,
+        mcpTokenUrl: `${mcpUrl}?token=${encodeURIComponent(nextToken)}`,
+      });
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/mcp/host/status') {
+      const hostId = String(urlObj.searchParams.get('hostId') || '').trim();
+      const rec = verifyHostBearer(req, urlObj, hostId);
+      if (!rec) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized MCP host' });
+        return true;
+      }
+      const live = liveHosts.get(hostId);
+      const baseUrl = getMcpBaseUrl(req);
+      sendJson(res, 200, {
+        ok: true,
+        hostId,
+        online: Boolean(live && live.res && !live.res.writableEnded),
+        connectedAt: live?.connectedAt || 0,
+        lastSeenAt: rec.lastSeenAt || 0,
+        pendingCalls: live?.pendingCalls?.size || 0,
+        toolsCount: (rec.tools || DEFAULT_MCP_TOOLS).length,
+        mcpUrl: `${baseUrl}/mcp/${encodeURIComponent(hostId)}`,
+      });
+      return true;
+    }
+
+    // ── 2. OAuth 2.0 / 2.1 Discovery & Authorization Endpoints ──
+    if (
+      method === 'OPTIONS' &&
+      (pathname.startsWith('/mcp/') || pathname.startsWith('/.well-known/') || pathname.startsWith('/oauth/'))
+    ) {
+      setMcpCorsHeaders(res);
+      res.writeHead(204);
+      res.end();
+      return true;
+    }
+
+    const prMatch = pathname.match(/^\/\.well-known\/oauth-protected-resource(\/mcp\/[a-zA-Z0-9_-]{8,64})?\/?$/);
+    if (method === 'GET' && prMatch) {
+      const baseUrl = getMcpBaseUrl(req);
+      const resPath = prMatch[1] || '/mcp';
+      sendMcpJson(res, 200, {
+        resource: `${baseUrl}${resPath}`,
+        authorization_servers: [baseUrl],
+        scopes_supported: ['mcp'],
+        bearer_methods_supported: ['header', 'query'],
+      });
+      return true;
+    }
+
+    if (
+      method === 'GET' &&
+      (pathname === '/.well-known/oauth-authorization-server' ||
+        pathname === '/.well-known/openid-configuration' ||
+        /^\/\.well-known\/oauth-authorization-server\/mcp(\/[a-zA-Z0-9_-]{8,64})?\/?$/.test(pathname))
+    ) {
+      const baseUrl = getMcpBaseUrl(req);
+      sendMcpJson(res, 200, {
+        issuer: baseUrl,
+        authorization_endpoint: `${baseUrl}/oauth/authorize`,
+        token_endpoint: `${baseUrl}/oauth/token`,
+        registration_endpoint: `${baseUrl}/oauth/register`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code'],
+        code_challenge_methods_supported: ['S256', 'plain'],
+        token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+        scopes_supported: ['mcp'],
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/oauth/register') {
+      if (!checkRateLimit(`oauthreg:${ip}`, 40, 5 * 60 * 1000)) {
+        sendMcpJson(res, 429, { error: 'too_many_requests' });
+        return true;
+      }
+      const body = await readJsonBody(req, 32 * 1024).catch(() => ({}));
+      sendMcpJson(res, 201, {
+        client_id: String(body.client_id || 'zgm_client_' + crypto.randomBytes(8).toString('hex')),
+        client_secret: '',
+        redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris : [],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      });
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/oauth/authorize') {
+      const redirectUri = String(urlObj.searchParams.get('redirect_uri') || '').trim();
+      const state = String(urlObj.searchParams.get('state') || '');
+      const codeChallenge = String(urlObj.searchParams.get('code_challenge') || '').trim();
+      const codeChallengeMethod = String(urlObj.searchParams.get('code_challenge_method') || 'S256').trim().toUpperCase();
+
+      if (!isAllowedOAuthRedirect(redirectUri)) {
+        sendMcpJson(res, 400, { error: 'invalid_request', error_description: 'redirect_uri must be a valid https:// URL.' });
+        return true;
+      }
+
+      const { hostId, embeddedToken } = extractHostIdFromOAuthParams(urlObj);
+      const hostRec = hostId ? persistedHosts.get(hostId) : null;
+      if (!hostRec) {
+        sendMcpJson(res, 400, {
+          error: 'invalid_request',
+          error_description: 'Unknown MCP hostId. Start ZeroG Web Bridge and connect it to this Relay first.',
+        });
+        return true;
+      }
+
+      // Fast path: if the resource/query already carries the exact matching MCP token, issue code immediately
+      if (embeddedToken && safeEqual(sha256Hex(embeddedToken), hostRec.mcpTokenHash)) {
+        const code = issueOAuthCode({
+          hostId,
+          mcpToken: embeddedToken,
+          redirectUri,
+          codeChallenge,
+          codeChallengeMethod,
+        });
+        const target = new URL(redirectUri);
+        target.searchParams.set('code', code);
+        if (state) target.searchParams.set('state', state);
+        res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
+        res.end();
+        return true;
+      }
+
+      const nonce = crypto.randomBytes(20).toString('base64url');
+      oauthConsentNonces.set(nonce, {
+        hostId,
+        redirectUri,
+        state,
+        codeChallenge,
+        codeChallengeMethod,
+        expiresAt: Date.now() + 10 * 60 * 1000,
+      });
+
+      const html = renderOAuthConsentHtml({ nonce, hostRec, redirectUri });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none';",
+      });
+      res.end(html);
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/oauth/authorize') {
+      if (!checkRateLimit(`oauthauth:${ip}`, 20, 5 * 60 * 1000)) {
+        sendMcpJson(res, 429, { error: 'too_many_requests' });
+        return true;
+      }
+      const raw = await readRawBody(req, 32 * 1024);
+      const form = new URLSearchParams(raw);
+      const nonce = String(form.get('nonce') || '').trim();
+      const pending = nonce ? oauthConsentNonces.get(nonce) : null;
+      if (!pending || Date.now() > pending.expiresAt) {
+        if (nonce) oauthConsentNonces.delete(nonce);
+        sendMcpJson(res, 400, { error: 'invalid_request', error_description: 'Authorization session expired. Please retry from your AI client.' });
+        return true;
+      }
+      const hostRec = persistedHosts.get(pending.hostId);
+      if (!hostRec) {
+        oauthConsentNonces.delete(nonce);
+        sendMcpJson(res, 400, { error: 'invalid_request', error_description: 'MCP host no longer registered.' });
+        return true;
+      }
+
+      const submittedToken = String(form.get('mcpToken') || '').trim();
+      const accessKey = String(form.get('accessKey') || '').trim();
+      const username = String(form.get('username') || '').trim();
+      const password = String(form.get('password') || '');
+
+      let authorized = false;
+      let resolvedMcpToken = '';
+      if (submittedToken && safeEqual(sha256Hex(submittedToken), hostRec.mcpTokenHash)) {
+        authorized = true;
+        resolvedMcpToken = submittedToken;
+      } else if (accessKey || (username && password)) {
+        const authRes = verifyHostCredentials({ accessKey, username, password });
+        if (authRes.ok && (hostRec.owner === 'open' || authRes.owner === hostRec.owner || accessKey)) {
+          resolvedMcpToken = decryptSecret(hostRec.mcpTokenEnc);
+          authorized = Boolean(resolvedMcpToken);
+        }
+      }
+
+      if (!authorized || !resolvedMcpToken) {
+        const html = renderOAuthConsentHtml({
+          nonce,
+          hostRec,
+          redirectUri: pending.redirectUri,
+          errorMsg: '凭证验证失败：请核对 MCP Token 或 Relay 密钥 / 账号密码。',
+        });
+        res.writeHead(401, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none';",
+        });
+        res.end(html);
+        return true;
+      }
+
+      oauthConsentNonces.delete(nonce);
+      const code = issueOAuthCode({
+        hostId: pending.hostId,
+        mcpToken: resolvedMcpToken,
+        redirectUri: pending.redirectUri,
+        codeChallenge: pending.codeChallenge,
+        codeChallengeMethod: pending.codeChallengeMethod,
+      });
+      const target = new URL(pending.redirectUri);
+      target.searchParams.set('code', code);
+      if (pending.state) target.searchParams.set('state', pending.state);
+      res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
+      res.end();
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/oauth/token') {
+      const raw = await readRawBody(req, 32 * 1024);
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      let params;
+      if (ct.includes('application/json')) {
+        let obj = {};
+        try { obj = JSON.parse(raw || '{}'); } catch (_) {}
+        params = new URLSearchParams(Object.entries(obj).map(([k, v]) => [k, String(v ?? '')]));
+      } else {
+        params = new URLSearchParams(raw);
+      }
+      const code = String(params.get('code') || '').trim();
+      const verifier = String(params.get('code_verifier') || '').trim();
+      const grant = code ? oauthCodes.get(code) : null;
+      if (code) oauthCodes.delete(code);
+
+      if (!grant || Date.now() > grant.expiresAt) {
+        sendMcpJson(res, 400, { error: 'invalid_grant', error_description: 'Authorization code is invalid or expired.' });
+        return true;
+      }
+      if (!verifyPkce(verifier, grant.codeChallenge, grant.codeChallengeMethod)) {
+        sendMcpJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE code_verifier verification failed.' });
+        return true;
+      }
+      sendMcpJson(res, 200, {
+        access_token: grant.mcpToken,
+        token_type: 'Bearer',
+        expires_in: 31536000,
+        scope: 'mcp',
+      });
+      return true;
+    }
+
+    // ── 3. Public Remote MCP Streamable HTTP Endpoint (/mcp/<hostId>) ──
+    const mcpMatch = pathname.match(/^\/mcp\/([a-zA-Z0-9_-]{8,64})\/?$/);
+    if (!mcpMatch) return false;
+
+    const hostId = mcpMatch[1];
+    const hostRec = persistedHosts.get(hostId);
+    const baseUrl = getMcpBaseUrl(req);
+
+    if (method === 'HEAD') {
+      setMcpCorsHeaders(res);
+      res.writeHead(hostRec ? 200 : 404, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return true;
+    }
+
+    if (!hostRec) {
+      sendMcpJson(res, 404, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32004, message: `Unknown MCP host: ${hostId}` },
+      });
+      return true;
+    }
+
+    if (method === 'DELETE') {
+      const sid = String(req.headers['mcp-session-id'] || '').trim();
+      if (sid && mcpSessions.get(sid)?.hostId === hostId) {
+        mcpSessions.delete(sid);
+      }
+      setMcpCorsHeaders(res);
+      res.writeHead(204, { Allow: 'GET, POST, HEAD, DELETE, OPTIONS' });
+      res.end();
+      return true;
+    }
+
+    if (!verifyMcpClientToken(req, urlObj, hostRec)) {
+      const resourceMetaUrl = `${baseUrl}/.well-known/oauth-protected-resource/mcp/${encodeURIComponent(hostId)}`;
+      sendMcpJson(
+        res,
+        401,
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32001, message: 'Unauthorized MCP token' },
+        },
+        {
+          'WWW-Authenticate': `Bearer realm="zerog-mcp", resource_metadata="${resourceMetaUrl}"`,
+        }
+      );
+      return true;
+    }
+
+    if (method === 'GET') {
+      const sid = getOrKeepMcpSession(req, hostId, false);
+      setMcpCorsHeaders(res);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store, no-transform',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        ...(sid ? { 'Mcp-Session-Id': sid } : {}),
+      });
+      res.flushHeaders?.();
+      res.write(`: zerog-mcp stream ready\n\n`);
+      const timer = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) {
+          try { res.write(': keepalive\n\n'); } catch (_) {}
+        }
+      }, 20000);
+      req.on('close', () => clearInterval(timer));
+      return true;
+    }
+
+    if (method !== 'POST') {
+      setMcpCorsHeaders(res);
+      res.writeHead(405, { Allow: 'GET, POST, HEAD, DELETE, OPTIONS' });
+      res.end();
+      return true;
+    }
+
+    const rawBody = await readRawBody(req, 4 * 1024 * 1024);
+    let rpcPayload;
+    try {
+      rpcPayload = JSON.parse(rawBody);
+    } catch (_) {
+      sendMcpJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return true;
+    }
+
+    const items = Array.isArray(rpcPayload) ? rpcPayload : [rpcPayload];
+    const hasInitialize = items.some((it) => it && it.method === 'initialize');
+    const mcpSessionId = getOrKeepMcpSession(req, hostId, hasInitialize);
+    const protocolHeader = String(req.headers['mcp-protocol-version'] || MCP_DEFAULT_PROTOCOL);
+
+    const handleOneRpc = async (msg) => {
+      if (!msg || typeof msg !== 'object') return null;
+      const id = msg.id;
+      const rpcMethod = String(msg.method || '');
+      const isNotif = id === undefined || id === null;
+
+      if (rpcMethod === 'initialize') {
+        if (isNotif) return null;
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: String(msg.params?.protocolVersion || MCP_DEFAULT_PROTOCOL),
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
+            instructions: MCP_INSTRUCTIONS,
+          },
+        };
+      }
+
+      if (rpcMethod === 'ping') {
+        return isNotif ? null : { jsonrpc: '2.0', id, result: {} };
+      }
+
+      if (rpcMethod.startsWith('notifications/')) {
+        return null;
+      }
+
+      if (rpcMethod === 'tools/list') {
+        if (isNotif) return null;
+        const tools = withDefaultToolAnnotations(hostRec.tools);
+        return { jsonrpc: '2.0', id, result: { tools } };
+      }
+
+      if (rpcMethod === 'tools/call') {
+        if (isNotif) return null;
+        const toolName = String(msg.params?.name || '').trim();
+        const toolArgs = msg.params?.arguments && typeof msg.params.arguments === 'object' ? msg.params.arguments : {};
+        if (!toolName) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: 'Missing tool name' }], isError: true },
+          };
+        }
+        const reply = await dispatchToolCallToHost(hostId, {
+          mcpSessionId,
+          tool: toolName,
+          args: toolArgs,
+          timeoutMs: callTimeoutMs,
+        });
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: formatToolReplyToMcpResult(reply),
+        };
+      }
+
+      if (isNotif) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${rpcMethod}` },
+      };
+    };
+
+    const responses = [];
+    for (const item of items) {
+      const r = await handleOneRpc(item);
+      if (r) responses.push(r);
+    }
+
+    const extraHeaders = {
+      'Mcp-Protocol-Version': protocolHeader,
+      ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
+    };
+
+    if (!responses.length) {
+      setMcpCorsHeaders(res);
+      res.writeHead(202, extraHeaders);
+      res.end();
+      return true;
+    }
+
+    const outPayload = Array.isArray(rpcPayload) ? responses : responses[0];
+    const accept = String(req.headers.accept || '').toLowerCase();
+    const wantsSseOnly = accept.includes('text/event-stream') && !accept.includes('application/json');
+    if (wantsSseOnly) {
+      sendMcpSseSingle(res, outPayload, extraHeaders);
+    } else {
+      sendMcpJson(res, 200, outPayload, extraHeaders);
+    }
+    return true;
+  }
+
+  function tick(now) {
+    for (const live of liveHosts.values()) {
+      if (live.res && !live.res.writableEnded) {
+        writeSse(live.res, 'ping', { ts: now });
+      }
+    }
+    for (const [code, g] of oauthCodes) {
+      if (now >= g.expiresAt) oauthCodes.delete(code);
+    }
+    for (const [nonce, p] of oauthConsentNonces) {
+      if (now >= p.expiresAt) oauthConsentNonces.delete(nonce);
+    }
+    for (const [sid, s] of mcpSessions) {
+      if (now - s.lastSeenAt > 6 * 60 * 60 * 1000) mcpSessions.delete(sid);
+    }
+  }
+
+  function getHealthStats() {
+    let onlineHosts = 0;
+    for (const live of liveHosts.values()) {
+      if (live.res && !live.res.writableEnded) onlineHosts += 1;
+    }
+    return {
+      mcpEnabled: true,
+      mcpHostsCount: persistedHosts.size,
+      mcpOnlineHostsCount: onlineHosts,
+      mcpPublicUrl: config.mcpPublicUrl || '',
+    };
+  }
+
+  function shutdown() {
+    for (const [hostId, live] of liveHosts) {
+      for (const [cid, p] of live.pendingCalls) {
+        clearTimeout(p.timer);
+        p.resolve({ ok: false, error: 'relay_shutdown', message: 'Relay server shutting down.' });
+        live.pendingCalls.delete(cid);
+      }
+      if (live.res && !live.res.writableEnded) {
+        try { live.res.end(); } catch (_) {}
+      }
+      liveHosts.delete(hostId);
+    }
+  }
+
+  return {
+    handleRequest,
+    tick,
+    getHealthStats,
+    shutdown,
+  };
+}

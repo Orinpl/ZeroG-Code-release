@@ -1,6 +1,6 @@
 FROM node:20-alpine
 WORKDIR /app
-COPY server.mjs ./
+COPY server.mjs mcpGateway.mjs ./
 COPY mobile ./mobile
 ENV HOST=0.0.0.0
 ENV PORT=18766

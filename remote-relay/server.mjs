@@ -19,11 +19,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { createMcpGateway } from './mcpGateway.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.2.0';
+const RELAY_VERSION = '1.3.0';
 
 // ─── Configuration Loading ───
 function loadJsonIfExists(filePath) {
@@ -44,6 +45,9 @@ const CONFIG = {
   host: process.env.HOST || fileConfig.host || '0.0.0.0',
   port: Number(process.env.PORT || fileConfig.port || 18766),
   publicUrl: String(process.env.PUBLIC_URL || fileConfig.publicUrl || '').replace(/\/+$/, ''),
+  mcpPublicUrl: String(process.env.MCP_PUBLIC_URL || fileConfig.mcpPublicUrl || '').replace(/\/+$/, ''),
+  mcpHostsFile: process.env.ZEROG_MCP_HOSTS_FILE || fileConfig.mcpHostsFile || path.join(__dirname, 'mcp-hosts.json'),
+  mcpCallTimeoutMs: Number(process.env.MCP_CALL_TIMEOUT_MS || fileConfig.mcpCallTimeoutMs || 95000),
   trustProxy: String(process.env.TRUST_PROXY ?? fileConfig.trustProxy ?? 'true').toLowerCase() !== 'false',
   tlsCert: process.env.TLS_CERT || fileConfig.tlsCert || '',
   tlsKey: process.env.TLS_KEY || fileConfig.tlsKey || '',
@@ -437,6 +441,22 @@ const rooms = new Map();
 /** @type {Map<string, string>} pairCode -> roomId */
 const pairCodeIndex = new Map();
 
+const mcpGateway = createMcpGateway({
+  config: CONFIG,
+  sessionSecret: SESSION_SECRET,
+  verifyHostCredentials,
+  getAuthPolicy,
+  getBaseUrl,
+  getBearerToken,
+  getClientIp,
+  checkRateLimit,
+  safeEqual,
+  sha256Hex,
+  readJsonBody,
+  sendJson,
+  writeSse,
+});
+
 function setRoomPairCode(room) {
   if (room.pairCode && pairCodeIndex.get(room.pairCode) === room.roomId) {
     pairCodeIndex.delete(room.pairCode);
@@ -576,8 +596,20 @@ async function handleRequest(req, res) {
         supportsUsers: policy.supportsUsers,
         roomsCount: rooms.size,
         uptimeSec: Math.floor(process.uptime()),
+        ...mcpGateway.getHealthStats(),
       });
       return;
+    }
+
+    // 2b. Remote MCP Gateway (Streamable HTTP + OAuth 2.0/2.1 + Desktop Host SSE Tunnel)
+    if (
+      pathname.startsWith('/mcp/') ||
+      pathname.startsWith('/api/mcp/') ||
+      pathname.startsWith('/.well-known/') ||
+      pathname.startsWith('/oauth/')
+    ) {
+      const handled = await mcpGateway.handleRequest(req, res, urlObj, pathname, method, ip);
+      if (handled) return;
     }
 
     // 3. Host Register (VS Code -> Relay)
@@ -1279,6 +1311,7 @@ setInterval(() => {
       pairCodeIndex.delete(room.pairCode);
     }
   }
+  mcpGateway.tick(now);
 }, 15000).unref();
 
 // ─── Server Startup ───
@@ -1318,6 +1351,7 @@ server.listen(CONFIG.port, CONFIG.host, () => {
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
+    mcpGateway.shutdown();
     for (const roomId of [...rooms.keys()]) {
       destroyRoom(roomId, 'relay_shutdown');
     }

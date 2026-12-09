@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ZeroG Code — Gemini Web Bridge",
-  "version": "2.7.0",
-  "description": "Bidirectional bridge between ZeroG Code (VS Code / Cursor) and gemini.google.com: local tools, model & effort sync, /sync & /pull history, auto-managed web tabs.",
+  "version": "2.8.0",
+  "description": "Bidirectional bridge between ZeroG Code (VS Code / Cursor) and gemini.google.com: native Remote MCP & local ReAct tools, model & effort sync, /sync & /pull history, auto-managed web tabs.",
   "icons": {
     "16": "icon.png",
     "48": "icon.png",

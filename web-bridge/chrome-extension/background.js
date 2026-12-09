@@ -1,10 +1,17 @@
-// Background Service Worker (v2.7.0):
+// Background Service Worker (v2.8.0):
 // 1. 严格隔离用户手动窗口 + 零残留受管窗口：绝不征用/跳转/关闭用户手动打开的 Gemini 页签，仅复用真实空闲的插件受管页签
 // 2. 串行路由 + 实时探活：单飞指令队列防并发抢占，派发前实时探测 streaming/thinking/pendingReply/hasConversation，后台 WEB_TICK 驱动不抢焦点
 // 3. 单会话精准中断：停止指令严格按 sessionId / webChatUrl 路由到对应标签页，绝不连带中断其它会话
 // 4. 双向同步与 MV3 零页签常驻保活
 
 const BRIDGE_BASE = 'http://127.0.0.1:18765';
+const SILENT_BG_KEY = 'agwb_silent_background';
+const BRIDGE_WIN_ID_KEY = 'agwb_bridge_window_id';
+const BRIDGE_WIN_BOUNDS_KEY = 'agwb_bridge_window_bounds';
+let silentBackground = true; // 默认开启独立后台窗：在独立未聚焦小窗口内保持页签激活，不打扰主浏览器且不卡发送
+let bridgeWindowId = null;
+let bridgeWindowBounds = null;
+let creatingBridgeWindowPromise = null;
 let cachedModelLabel = '';
 let isPolling = false;
 let lastKeepaliveApiAt = 0;
@@ -20,14 +27,22 @@ const tempOpTabs = new Map(); // opId -> { tabId, closeAfter: boolean }
 const tabLastDispatchedAt = new Map(); // tabId -> timestamp（防止刚派发新任务就被上一轮延迟关掉）
 const tabWatchingMap = new Map(); // tabId -> { watching, sent, reqId, streaming, thinking, pendingReply, hasConversation, hasDraft, updatedAt }
 let serverActiveSessions = new Set(); // 服务端当前处于 queued / dispatched / streaming 的 sessionId 集合
+let serverMcpBusyMap = {}; // requestId -> { inFlight, holdUntil, toolCount }
 let mapLoadedPromise = null;
 
 function loadPersistedSessionMap() {
   if (mapLoadedPromise) return mapLoadedPromise;
   mapLoadedPromise = new Promise((resolve) => {
     if (!chrome.storage?.local) return resolve();
-    chrome.storage.local.get(['agwb_session_tabs', 'agwb_managed_tabs'], (res) => {
-      const hasManagedList = Array.isArray(res?.agwb_managed_tabs);
+    chrome.storage.local.get(
+      ['agwb_session_tabs', 'agwb_managed_tabs', SILENT_BG_KEY, BRIDGE_WIN_ID_KEY, BRIDGE_WIN_BOUNDS_KEY],
+      (res) => {
+        silentBackground = res?.[SILENT_BG_KEY] !== false;
+        if (Number(res?.[BRIDGE_WIN_ID_KEY])) bridgeWindowId = Number(res[BRIDGE_WIN_ID_KEY]);
+        if (res?.[BRIDGE_WIN_BOUNDS_KEY] && typeof res[BRIDGE_WIN_BOUNDS_KEY] === 'object') {
+          bridgeWindowBounds = res[BRIDGE_WIN_BOUNDS_KEY];
+        }
+        const hasManagedList = Array.isArray(res?.agwb_managed_tabs);
       if (hasManagedList) {
         for (const tid of res.agwb_managed_tabs) {
           if (Number(tid)) managedTabIds.add(Number(tid));
@@ -45,9 +60,106 @@ function loadPersistedSessionMap() {
         }
       }
       resolve();
-    });
+      }
+    );
   });
   return mapLoadedPromise;
+}
+
+function getWindowById(windowId) {
+  return new Promise((resolve) => {
+    if (!chrome.windows || !windowId) return resolve(null);
+    chrome.windows.get(windowId, { populate: true }, (win) => {
+      if (chrome.runtime.lastError || !win) resolve(null);
+      else resolve(win);
+    });
+  });
+}
+
+function saveBridgeWindowBounds(win) {
+  if (!win || win.state !== 'normal') return;
+  const width = Number(win.width);
+  const height = Number(win.height);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 480 || height < 420) return;
+  const next = {
+    width: Math.round(width),
+    height: Math.round(height),
+    ...(Number.isFinite(Number(win.left)) ? { left: Math.round(Number(win.left)) } : {}),
+    ...(Number.isFinite(Number(win.top)) ? { top: Math.round(Number(win.top)) } : {}),
+  };
+  bridgeWindowBounds = next;
+  try {
+    chrome.storage?.local?.set({ [BRIDGE_WIN_BOUNDS_KEY]: next });
+  } catch (_) {}
+}
+
+chrome.windows?.onBoundsChanged?.addListener((win) => {
+  if (win?.id && win.id === bridgeWindowId) {
+    saveBridgeWindowBounds(win);
+  }
+});
+
+chrome.windows?.onRemoved?.addListener((winId) => {
+  if (winId && winId === bridgeWindowId) {
+    bridgeWindowId = null;
+    try {
+      chrome.storage?.local?.remove(BRIDGE_WIN_ID_KEY);
+    } catch (_) {}
+  }
+});
+
+async function ensureBridgeWindow(initialUrl) {
+  await loadPersistedSessionMap();
+  if (bridgeWindowId) {
+    const existing = await getWindowById(bridgeWindowId);
+    if (existing && existing.type === 'normal') {
+      return { win: existing, created: false, firstTab: null };
+    }
+    bridgeWindowId = null;
+  }
+  if (creatingBridgeWindowPromise) {
+    const win = await creatingBridgeWindowPromise;
+    return { win, created: false, firstTab: null };
+  }
+  let createdTab = null;
+  creatingBridgeWindowPromise = new Promise((resolve) => {
+    const opts = {
+      url: initialUrl || 'https://gemini.google.com/app',
+      focused: false,
+      type: 'normal',
+      width: bridgeWindowBounds?.width || 960,
+      height: bridgeWindowBounds?.height || 760,
+      ...(Number.isFinite(bridgeWindowBounds?.left) && Number.isFinite(bridgeWindowBounds?.top)
+        ? { left: bridgeWindowBounds.left, top: bridgeWindowBounds.top }
+        : {}),
+    };
+    const createWin = (createOpts, retried = false) => {
+      chrome.windows.create(createOpts, (win) => {
+        if (chrome.runtime.lastError || !win?.id) {
+          // 屏幕布局变更导致旧坐标越界时，去掉 left/top 重试一次
+          if (!retried && ('left' in createOpts || 'top' in createOpts)) {
+            const { left, top, ...fallbackOpts } = createOpts;
+            return createWin(fallbackOpts, true);
+          }
+          return resolve(null);
+        }
+        bridgeWindowId = win.id;
+        createdTab = win.tabs?.[0] || null;
+        try {
+          chrome.storage?.local?.set({ [BRIDGE_WIN_ID_KEY]: win.id });
+        } catch (_) {}
+        saveBridgeWindowBounds(win);
+        resolve(win);
+      });
+    };
+    createWin(opts);
+  });
+  try {
+    const win = await creatingBridgeWindowPromise;
+    return { win, created: Boolean(win?.id && createdTab?.id), firstTab: createdTab };
+  } finally {
+    creatingBridgeWindowPromise = null;
+  }
 }
 
 function savePersistedSessionMap() {
@@ -168,6 +280,11 @@ async function safeCloseTab(tabId) {
     return false;
   }
 
+  if (target.windowId && target.windowId === bridgeWindowId) {
+    const win = await getWindowById(bridgeWindowId);
+    if (win) saveBridgeWindowBounds(win);
+  }
+
   const allTabs = await queryAllBrowserTabs();
   if (allTabs.length <= 1) {
     await new Promise((resolve) => {
@@ -217,7 +334,7 @@ function probeTabState(tabId, timeoutMs = 420) {
     try {
       chrome.tabs.sendMessage(
         tabId,
-        { type: 'WEB_TICK', managed: isBridgeOwnedTab(tabId) },
+        { type: 'WEB_TICK', managed: isBridgeOwnedTab(tabId), mcpBusyMap: serverMcpBusyMap },
         (tickRes) => {
           if (chrome.runtime.lastError || !tickRes) {
             finish(null);
@@ -272,6 +389,7 @@ async function findReusableManagedTab(allTabs, ignoreSessionId = '', { requireBl
   for (const t of allTabs || []) {
     if (!t?.id) continue;
     if (!isManagedTab(t.id)) continue;
+    if (silentBackground && (!bridgeWindowId || t.windowId !== bridgeWindowId)) continue;
     if (tabSessions.has(t.id) || reservedTabIds.has(t.id)) continue;
     if (requireBlank && !isBlankNewChatUrl(t.url)) continue;
     if (t.status && t.status !== 'complete') continue;
@@ -327,7 +445,28 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
   });
 }
 
-function createGeminiTab(url = 'https://gemini.google.com/app', active = true) {
+async function createGeminiTab(url = 'https://gemini.google.com/app', active = true, { useDedicatedWindow = silentBackground } = {}) {
+  if (useDedicatedWindow && chrome.windows) {
+    const { win, created, firstTab } = await ensureBridgeWindow(url);
+    if (created && firstTab?.id) {
+      managedTabIds.add(firstTab.id);
+      savePersistedSessionMap();
+      const readyTab = await waitForTabComplete(firstTab.id);
+      return readyTab || firstTab;
+    }
+    if (win?.id) {
+      return new Promise((resolve) => {
+        // 独立后台窗口内必须 active: true，避免后台页签冻结 rAF 导致 Gemini 输入框卡住发不出
+        chrome.tabs.create({ windowId: win.id, url, active: true }, async (tab) => {
+          if (chrome.runtime.lastError || !tab?.id) return resolve(null);
+          managedTabIds.add(tab.id);
+          savePersistedSessionMap();
+          const readyTab = await waitForTabComplete(tab.id);
+          resolve(readyTab || tab);
+        });
+      });
+    }
+  }
   return new Promise((resolve) => {
     chrome.tabs.create({ url, active }, async (tab) => {
       if (chrome.runtime.lastError || !tab?.id) return resolve(null);
@@ -339,11 +478,16 @@ function createGeminiTab(url = 'https://gemini.google.com/app', active = true) {
   });
 }
 
-function navigateGeminiTab(tabId, url, active = true) {
+async function navigateGeminiTab(tabId, url, active = true) {
+  let effectiveActive = active;
+  if (silentBackground && bridgeWindowId) {
+    const cur = await getTabById(tabId);
+    if (cur?.windowId === bridgeWindowId) effectiveActive = true;
+  }
   return new Promise((resolve) => {
     managedTabIds.add(tabId);
     savePersistedSessionMap();
-    chrome.tabs.update(tabId, { url, active }, async (tab) => {
+    chrome.tabs.update(tabId, { url, active: effectiveActive }, async (tab) => {
       if (chrome.runtime.lastError || !tab?.id) return resolve(null);
       const readyTab = await waitForTabComplete(tab.id);
       resolve(readyTab || tab);
@@ -401,6 +545,8 @@ async function resolveTargetTabForCommand(cmd) {
 
   const allTabs = await queryGeminiTabs();
   const preserveUserFocus = isUserViewingUnmanagedGeminiTab(allTabs);
+  const canActivateTab = (tab) =>
+    Boolean((silentBackground && bridgeWindowId && tab?.windowId === bridgeWindowId) || !preserveUserFocus);
 
   if (cmd?.action !== 'send') {
     // 非 send 辅助指令（如 set_model）仅使用空闲的插件受管页签，严禁干扰用户手动打开的 Gemini 窗口
@@ -426,7 +572,7 @@ async function resolveTargetTabForCommand(cmd) {
     if (cmd?.action === 'set_model') {
       // 没有空闲受管页签且需要显式发现模型列表（discover）时，后台临时打开一个受管页签抓取后自动关闭，绝不打扰用户手动页签
       if (cmd?.discover) {
-        const tempTab = await createGeminiTab('https://gemini.google.com/app', false);
+        const tempTab = await createGeminiTab('https://gemini.google.com/app', false, { useDedicatedWindow: false });
         if (tempTab?.id && cmd?.opId) {
           tempOpTabs.set(cmd.opId, { tabId: tempTab.id, closeAfter: true });
           setTimeout(() => {
@@ -467,7 +613,7 @@ async function resolveTargetTabForCommand(cmd) {
         if (!isNewChat && targetCid && curCid !== targetCid) {
           return await navigateGeminiTab(boundTab.id, targetChatUrl, !preserveUserFocus);
         }
-        if (!preserveUserFocus) {
+        if (canActivateTab(boundTab)) {
           try {
             chrome.tabs.update(boundTab.id, { active: true });
           } catch (_) {}
@@ -494,7 +640,7 @@ async function resolveTargetTabForCommand(cmd) {
         if (!ownedByOtherActive && !busyWithOther && !reservedTabIds.has(matchingTab.id)) {
           if (sid) bindSessionToTab(sid, matchingTab.id, isManagedTab(matchingTab.id));
           if (allowAutoClose) await closeOtherSessionTabs(sid, matchingTab.id);
-          if (!preserveUserFocus) {
+          if (canActivateTab(matchingTab)) {
             try {
               chrome.tabs.update(matchingTab.id, { active: true });
             } catch (_) {}
@@ -528,7 +674,7 @@ async function resolveTargetTabForCommand(cmd) {
   if (unboundBlankManagedTab) {
     if (sid) bindSessionToTab(sid, unboundBlankManagedTab.id, true);
     if (allowAutoClose) await closeOtherSessionTabs(sid, unboundBlankManagedTab.id);
-    if (!preserveUserFocus) {
+    if (canActivateTab(unboundBlankManagedTab)) {
       try {
         chrome.tabs.update(unboundBlankManagedTab.id, { active: true });
       } catch (_) {}
@@ -684,7 +830,7 @@ async function handleListConversationsCommand(cmd) {
   let openedTemp = false;
 
   if (!targetTab) {
-    targetTab = await createGeminiTab('https://gemini.google.com/app', false);
+    targetTab = await createGeminiTab('https://gemini.google.com/app', false, { useDedicatedWindow: false });
     openedTemp = true;
   }
 
@@ -748,6 +894,8 @@ async function handleFetchConversationCommand(cmd) {
   const canonicalUrl = `https://gemini.google.com/app/${chatId}`;
   const allTabs = await queryGeminiTabs();
   const preserveUserFocus = isUserViewingUnmanagedGeminiTab(allTabs);
+  const canActivateFetchTab = (tab) =>
+    Boolean((silentBackground && bridgeWindowId && tab?.windowId === bridgeWindowId) || !preserveUserFocus);
   let targetTab = allTabs.find((t) => t.id && t.url && t.url.includes(`/app/${chatId}`)) || null;
   const wasAlreadyOpen = Boolean(targetTab);
   let shouldCloseAfter = cmd?.closeAfter !== false;
@@ -770,7 +918,7 @@ async function handleFetchConversationCommand(cmd) {
     if (!isManagedTab(targetTab.id) || isTabBusy(targetTab.id) || isTabLiveActive(live) || (wasAlreadyOpen && tabSessions.has(targetTab.id))) {
       shouldCloseAfter = false;
     }
-    if (!preserveUserFocus) {
+    if (canActivateFetchTab(targetTab)) {
       try {
         chrome.tabs.update(targetTab.id, { active: true });
       } catch (_) {}
@@ -902,10 +1050,11 @@ async function backgroundPollTick() {
       if (Array.isArray(data?.activeSessionIds)) {
         serverActiveSessions = new Set(data.activeSessionIds);
       }
+      serverMcpBusyMap = data?.mcpBusyMap && typeof data.mcpBusyMap === 'object' ? data.mcpBusyMap : {};
       if (data?.command) {
         enqueueCommand(() => sendCommandToGeminiTab(data.command));
       } else {
-        // 若用户正停留在自己手动打开的 Gemini 页签上，绝不轮转切走用户焦点（后台受管页签仍由 350ms WEB_TICK 持续驱动解析）
+        // 仅在独立后台窗内部（或用户未停留在手动 Gemini 页签且关闭了独立后台窗时）轮转多任务页签，绝不干扰主浏览器窗口
         const userOnManualTab = isUserViewingUnmanagedGeminiTab(tabs);
         const anySendingNow = tabs.some((t) => {
           const w = tabWatchingMap.get(t.id);
@@ -913,9 +1062,11 @@ async function backgroundPollTick() {
         });
         const generatingTabs = tabs.filter((t) => {
           const w = tabWatchingMap.get(t.id);
-          return t.id && isBridgeOwnedTab(t.id) && w?.watching && w?.sent;
+          if (!(t.id && isBridgeOwnedTab(t.id) && w?.watching && w?.sent)) return false;
+          if (silentBackground) return Boolean(bridgeWindowId && t.windowId === bridgeWindowId);
+          return !userOnManualTab;
         });
-        if (!userOnManualTab && !anySendingNow && generatingTabs.length >= 2 && now - lastTabRotateAt >= 2200) {
+        if (!anySendingNow && generatingTabs.length >= 2 && now - lastTabRotateAt >= 2200) {
           lastTabRotateAt = now;
           rotateCursor = (rotateCursor + 1) % generatingTabs.length;
           const nextTab = generatingTabs[rotateCursor];
@@ -944,6 +1095,12 @@ function ensureKeepaliveAlarm() {
 chrome.alarms?.onAlarm?.addListener((alarm) => {
   if (alarm?.name === 'agwb-keepalive-alarm') {
     backgroundPollTick();
+  }
+});
+
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area === 'local' && changes[SILENT_BG_KEY]) {
+    silentBackground = changes[SILENT_BG_KEY].newValue !== false;
   }
 });
 

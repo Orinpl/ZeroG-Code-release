@@ -370,15 +370,16 @@ if (-not $SkipMcp -and -not $SkipWebBridge) {
   Ok "MCP server registered: gemini-web-agent -> $mcpCfgPath"
 }
 
-# ── 6. Optional: Install zerog-code-deploy Skill ─────────────
+# ── 6. Optional: Install ZeroG Code Skills ───────────────────
 if ($InstallSkill) {
-  $srcSkill = Join-Path $resolvedRepo 'skills\zerog-code-deploy'
-  if (Test-Path $srcSkill) {
+  foreach ($skillName in @('zerog-code-deploy', 'zerog-code-webmcp-deploy')) {
+    $srcSkill = Join-Path $resolvedRepo "skills\$skillName"
+    if (-not (Test-Path $srcSkill)) { continue }
     $targets = @(
-      (Join-Path $env:USERPROFILE '.gemini\config\skills\zerog-code-deploy')
+      (Join-Path $env:USERPROFILE ".gemini\config\skills\$skillName")
     )
     if (Test-Path (Join-Path $env:USERPROFILE '.claude')) {
-      $targets += (Join-Path $env:USERPROFILE '.claude\skills\zerog-code-deploy')
+      $targets += (Join-Path $env:USERPROFILE ".claude\skills\$skillName")
     }
     foreach ($dst in $targets) {
       if ([string]::Equals($srcSkill.TrimEnd('\'), $dst.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {

@@ -35,6 +35,7 @@ fi
 echo "[1/4] Copying relay files to $INSTALL_DIR ..."
 mkdir -p "$INSTALL_DIR/mobile"
 cp -f "$SCRIPT_DIR/server.mjs" "$INSTALL_DIR/server.mjs"
+cp -f "$SCRIPT_DIR/mcpGateway.mjs" "$INSTALL_DIR/mcpGateway.mjs"
 cp -rf "$SCRIPT_DIR/mobile/"* "$INSTALL_DIR/mobile/"
 
 if [ ! -f "$INSTALL_DIR/config.json" ]; then

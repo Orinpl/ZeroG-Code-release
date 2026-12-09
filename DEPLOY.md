@@ -2,9 +2,9 @@
 
 本文档覆盖 **ZeroG Code** 全栈 4 大组件的完整安装、配置与验证步骤：
 1. **Antigravity CLI (`agy`)** — 本地 CLI 引擎底座
-2. **ZeroG Code 插件（VS Code / Cursor）** — 预打包文件 [`dist/zerog-code-0.7.28.vsix`](dist/zerog-code-0.7.28.vsix)
+2. **ZeroG Code 插件（VS Code / Cursor）** — 预打包文件 [`dist/zerog-code-0.7.29.vsix`](dist/zerog-code-0.7.29.vsix)
 3. **本地 Web Bridge 守护进程 + MCP 服务** — [`web-bridge/`](web-bridge/)（运行于 `http://127.0.0.1:18765`）
-4. **Chrome MV3 浏览器拓展（`ZeroG Code — Gemini Web Bridge`）** — 预打包文件 [`dist/zerog-code-chrome-extension-2.7.0.zip`](dist/zerog-code-chrome-extension-2.7.0.zip)（解压源码同见 [`web-bridge/chrome-extension/`](web-bridge/chrome-extension/)）
+4. **Chrome MV3 浏览器拓展（`ZeroG Code — Gemini Web Bridge`）** — 预打包文件 [`dist/zerog-code-chrome-extension-2.8.0.zip`](dist/zerog-code-chrome-extension-2.8.0.zip)（解压源码同见 [`web-bridge/chrome-extension/`](web-bridge/chrome-extension/)）
 
 > 发布仓库（公开）：[https://github.com/Orinpl/ZeroG-Code-release](https://github.com/Orinpl/ZeroG-Code-release) · 源码仓库：[https://github.com/Orinpl/ZeroG-Code](https://github.com/Orinpl/ZeroG-Code)
 
@@ -30,11 +30,12 @@
 
 | 产物路径 | 组件 | 版本 | 用途 |
 |---|---|---|---|
-| `dist/zerog-code-0.7.28.vsix` | ZeroG Code VS Code / Cursor 插件 | `0.7.28` | 离线安装到 VS Code / Cursor（Extension ID：`orinpl.zerog-code`） |
-| `dist/zerog-code-chrome-extension-2.7.0.zip` | ZeroG Code — Gemini Web Bridge Chrome 拓展 | `2.7.0` | 解压后在 Chrome `chrome://extensions/` 加载 |
+| `dist/zerog-code-0.7.29.vsix` | ZeroG Code VS Code / Cursor 插件 | `0.7.29` | 离线安装到 VS Code / Cursor（Extension ID：`orinpl.zerog-code`） |
+| `dist/zerog-code-chrome-extension-2.8.0.zip` | ZeroG Code — Gemini Web Bridge Chrome 拓展 | `2.8.0` | 解压后在 Chrome `chrome://extensions/` 加载 |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机客户端（可选） | `1.0.0` | 安装到 Android 手机，配合自建 `remote-relay/` 远程操控桌面会话 |
-| `remote-relay/` | ZeroG Remote 自建 VPS 中继服务（可选） | `1.2.0` | 零依赖 Node.js 服务端（支持多用户 `users.json` 与一键 `deploy.sh`） |
-| `skills/zerog-code-deploy/` | AI Agent 自动化部署 Skill | 最新 | 交给 Antigravity / Claude Code 一键全自动部署 |
+| `remote-relay/` | ZeroG Remote 自建 VPS 中继服务（可选） | `1.3.0` | 零依赖 Node.js 服务端（支持多用户 `users.json`、原生 Web MCP 网关与一键 `deploy.sh`） |
+| `skills/zerog-code-deploy/` | AI Agent 全栈基础部署 Skill | 最新 | 交给 Antigravity / Claude Code 一键部署本地插件、Web Bridge 与 Chrome 拓展 |
+| `skills/zerog-code-webmcp-deploy/` | AI Agent 原生 Web MCP 部署 Skill | 最新 | 交给 Antigravity / Claude Code 部署 VPS Relay v1.3.0 + HTTPS 反代 + 本机出站隧道 + Gemini Custom App 绑定与端到端校验 |
 
 ---
 
@@ -113,12 +114,12 @@ agy
 #### 2) 安装 ZeroG Code 插件（VS Code / Cursor）
 ```powershell
 # VS Code
-code --install-extension .\dist\zerog-code-0.7.28.vsix --force
+code --install-extension .\dist\zerog-code-0.7.29.vsix --force
 
 # Cursor（可选）
-cursor --install-extension .\dist\zerog-code-0.7.28.vsix --force
+cursor --install-extension .\dist\zerog-code-0.7.29.vsix --force
 ```
-也可在 VS Code 左侧 **Extensions** 面板右上角 `...` → **Install from VSIX...** 中选择 `dist/zerog-code-0.7.28.vsix`。
+也可在 VS Code 左侧 **Extensions** 面板右上角 `...` → **Install from VSIX...** 中选择 `dist/zerog-code-0.7.29.vsix`。
 
 #### 3) 部署并启动本地 Web Bridge 与 MCP 服务
 ```powershell
@@ -129,7 +130,7 @@ New-Item -ItemType Directory -Force "$bridgeDst\chrome-extension" | Out-Null
 Copy-Item .\web-bridge\server.mjs, .\web-bridge\mcp-server.mjs, .\web-bridge\start-bridge.ps1, .\web-bridge\stop-bridge.ps1, .\web-bridge\README.md $bridgeDst -Force
 
 # 解压最新 Chrome 拓展包到运行时目录
-Expand-Archive -Path .\dist\zerog-code-chrome-extension-2.7.0.zip -DestinationPath "$bridgeDst\chrome-extension" -Force
+Expand-Archive -Path .\dist\zerog-code-chrome-extension-2.8.0.zip -DestinationPath "$bridgeDst\chrome-extension" -Force
 
 # 后台独立启动 Web Bridge（监听 127.0.0.1:18765，VS Code Reload Window 不会杀掉）
 & "$bridgeDst\start-bridge.ps1"
@@ -154,6 +155,22 @@ Expand-Archive -Path .\dist\zerog-code-chrome-extension-2.7.0.zip -DestinationPa
 
 ---
 
+## 三（附加）、部署 Native Web MCP（让网页版 / 手机版 Gemini 原生调用本机工具）
+
+如需开启 ZeroG Code `v0.7.29` 新增的 **Native Web MCP 网关**（单轮原生调用 20 个本机工具、零伪用户消息、支持多台电脑接入同一自建 VPS 中继）：
+
+1. 将 [`skills/zerog-code-webmcp-deploy/`](skills/zerog-code-webmcp-deploy/) 复制到技能目录（运行 `deploy.ps1 -InstallSkill` 或 `deploy.sh --install-skill` 会自动一并安装）：
+   - **Antigravity**：`%USERPROFILE%\.gemini\config\skills\zerog-code-webmcp-deploy`
+   - **Claude Code**：`%USERPROFILE%\.claude\skills\zerog-code-webmcp-deploy`
+2. 直接对 AI 说 **“部署 ZeroG Web MCP”**（或参阅 [`skills/zerog-code-webmcp-deploy/SKILL.md`](skills/zerog-code-webmcp-deploy/SKILL.md)），并可使用内置跨平台脚本完成检测、配置与公网端到端校验：
+   ```bash
+   node ./skills/zerog-code-webmcp-deploy/scripts/webmcp_setup.mjs status
+   node ./skills/zerog-code-webmcp-deploy/scripts/webmcp_setup.mjs probe-vps --url "https://<your-domain>"
+   node ./skills/zerog-code-webmcp-deploy/scripts/webmcp_setup.mjs verify
+   ```
+
+---
+
 ## 四、加载 Chrome 浏览器拓展（Chrome 安全机制要求手动操作一次）
 
 1. 在 Chrome 地址栏打开 `chrome://extensions/`。
@@ -162,7 +179,7 @@ Expand-Archive -Path .\dist\zerog-code-chrome-extension-2.7.0.zip -DestinationPa
    ```text
    %USERPROFILE%\.gemini\web-bridge\chrome-extension
    ```
-   > 也可以把 `dist/zerog-code-chrome-extension-2.7.0.zip` 解压到任意固定目录后选择该目录。
+   > 也可以把 `dist/zerog-code-chrome-extension-2.8.0.zip` 解压到任意固定目录后选择该目录。
    > 若此前已加载过旧版拓展，覆盖文件后只需在拓展卡片上点击 **刷新 ↻** 即可。
 4. 在 Chrome 中打开 `https://gemini.google.com` 并确保已登录。
 
@@ -173,7 +190,7 @@ Expand-Archive -Path .\dist\zerog-code-chrome-extension-2.7.0.zip -DestinationPa
 完成上述步骤后，运行以下两条校验命令：
 
 ```powershell
-# 1. 验证 VS Code 插件版本（应为 orinpl.zerog-code@0.7.28，且无旧版残留）
+# 1. 验证 VS Code 插件版本（应为 orinpl.zerog-code@0.7.29，且无旧版残留）
 code --list-extensions --show-versions | Select-String "zerog-code|ccweb|antigravity-tabs"
 
 # 2. 验证本地 Web Bridge 与 Chrome 拓展实时握手
@@ -181,7 +198,7 @@ Invoke-RestMethod http://127.0.0.1:18765/status | Select-Object ok, browserOnlin
 ```
 
 预期正常输出：
-- `orinpl.zerog-code@0.7.28`
+- `orinpl.zerog-code@0.7.29`
 - `ok: True` 且 `browserOnline: True`
 
 随后在 VS Code / Cursor 中：

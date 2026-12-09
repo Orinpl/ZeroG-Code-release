@@ -10,6 +10,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +50,15 @@ import {
   resolveSubagentRolePreset,
   buildRoleSubagentProtocol,
 } from './harness/subagentRoles.mjs';
+import {
+  snapshotBeforeWrite,
+  movePathToTrash,
+  appendSafetyAudit,
+  startBackgroundJob,
+  getBackgroundJob,
+  listBackgroundJobs,
+} from './harness/safetyStore.mjs';
+import { createMcpRelayClient } from './harness/mcpRelayClient.mjs';
 
 const SERVER_STARTED_AT = Date.now();
 
@@ -56,10 +66,11 @@ const sessionLastUiMode = new Map();
 const pendingApprovalResolvers = new Map();
 
 function requiresAskModeApproval(toolName, args = {}, execContext = {}) {
+  if (execContext.skipAskApproval) return false;
   if (execContext.isSubagent || !execContext.parentTask) return false;
   const mode = normalizeUiMode(execContext.parentTask.uiMode || execContext.uiMode);
   if (mode !== 'default') return false;
-  if (toolName === 'edit_file' || toolName === 'write_file' || toolName === 'mcp_call') return true;
+  if (toolName === 'edit_file' || toolName === 'write_file' || toolName === 'delete_file' || toolName === 'mcp_call') return true;
   if (toolName === 'run_command') {
     const cmd = String(args.command || args.CommandLine || '').trim();
     return !/^(git\s+(status|log|diff|branch|show)|ls|dir|pwd|cat|type|head|tail|Get-ChildItem|Get-Content|Select-String|Test-Path|node\s+--check)\b/i.test(cmd);
@@ -653,11 +664,18 @@ async function callMcpToolOnce(serverName, toolName, toolArgs = {}) {
 }
 
 const PARALLEL_LOCAL_TOOLS = new Set([
+  'ws_info',
   'get_context',
   'read_file',
+  'read_image',
   'list_dir',
   'search_code',
   'find_files',
+  'git_status',
+  'git_diff',
+  'git_log',
+  'job_output',
+  'confirm_action',
   'mcp_list',
   'web_subagent',
 ]);
@@ -873,7 +891,9 @@ class LocalToolExecutor {
           }
         }
         const after = before.split(actualTarget).join(actualReplacement);
+        const snapPath = snapshotBeforeWrite(DIR, targetPath);
         fs.writeFileSync(targetPath, after, 'utf8');
+        appendSafetyAudit(DIR, { tool: toolName, path: targetPath, snapshot: snapPath || undefined });
         if (execContext.parentTask?.sessionId && !execContext.isSubagent) {
           try {
             recordTouchedFile(execContext.parentTask.sessionId, toDisplayPath(targetPath), execContext.uiMode);
@@ -884,7 +904,7 @@ class LocalToolExecutor {
           tool: toolName,
           title: path.basename(targetPath),
           args: { Path: targetPath, Target: target, Replacement: replacement },
-          output: `已成功修改文件: ${targetPath}`,
+          output: `已成功修改文件: ${targetPath}${snapPath ? ` (已自动快照)` : ''}`,
         };
       }
 
@@ -893,8 +913,10 @@ class LocalToolExecutor {
           return { ok: false, tool: toolName, title: 'write_file', output: 'write_file 缺少 path 参数' };
         }
         fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+        const snapPath = snapshotBeforeWrite(DIR, targetPath);
         const content = String(args.content ?? args.Content ?? '');
         fs.writeFileSync(targetPath, content, 'utf8');
+        appendSafetyAudit(DIR, { tool: toolName, path: targetPath, bytes: content.length, snapshot: snapPath || undefined });
         if (execContext.parentTask?.sessionId && !execContext.isSubagent) {
           try {
             recordTouchedFile(execContext.parentTask.sessionId, toDisplayPath(targetPath), execContext.uiMode);
@@ -905,7 +927,156 @@ class LocalToolExecutor {
           tool: toolName,
           title: path.basename(targetPath),
           args: { Path: targetPath, Content: content },
-          output: `已成功写入文件: ${targetPath} (${content.length} 字符)`,
+          output: `已成功写入文件: ${targetPath} (${content.length} 字符${snapPath ? '，覆盖前已自动快照' : ''})`,
+        };
+      }
+
+      if (toolName === 'delete_file') {
+        if (!targetPath || !fs.existsSync(targetPath)) {
+          return { ok: false, tool: toolName, title: rawPath || 'delete_file', output: `目标不存在: ${targetPath}` };
+        }
+        const trashDest = movePathToTrash(DIR, targetPath);
+        appendSafetyAudit(DIR, { tool: toolName, path: targetPath, trash: trashDest, reason: String(args.reason || '') });
+        if (execContext.parentTask?.sessionId && !execContext.isSubagent) {
+          try {
+            recordTouchedFile(execContext.parentTask.sessionId, toDisplayPath(targetPath), execContext.uiMode);
+          } catch (_) {}
+        }
+        return {
+          ok: true,
+          tool: toolName,
+          title: path.basename(targetPath),
+          args: { Path: targetPath, Reason: String(args.reason || '') },
+          output: `已安全软删除并移入回收站: ${targetPath} -> ${toDisplayPath(trashDest)}`,
+        };
+      }
+
+      if (toolName === 'read_image') {
+        if (!targetPath || !fs.existsSync(targetPath)) {
+          return { ok: false, tool: toolName, title: rawPath || 'read_image', output: `图片不存在: ${targetPath}` };
+        }
+        const st = fs.statSync(targetPath);
+        if (!st.isFile()) {
+          return { ok: false, tool: toolName, title: path.basename(targetPath), output: `目标不是文件: ${targetPath}` };
+        }
+        if (st.size > 3 * 1024 * 1024) {
+          return { ok: false, tool: toolName, title: path.basename(targetPath), output: `图片超过 3 MB 上限 (${(st.size / 1048576).toFixed(2)} MB): ${targetPath}` };
+        }
+        const ext = path.extname(targetPath).toLowerCase();
+        const mimeMap = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+        const mimeType = mimeMap[ext];
+        if (!mimeType) {
+          return { ok: false, tool: toolName, title: path.basename(targetPath), output: `不支持的图片格式 (${ext})，仅支持 png/jpg/webp/gif` };
+        }
+        const data = fs.readFileSync(targetPath).toString('base64');
+        return {
+          ok: true,
+          tool: toolName,
+          title: path.basename(targetPath),
+          args: { Path: targetPath, MimeType: mimeType, Bytes: st.size },
+          image: { mimeType, data },
+          output: `已读取图片: ${toDisplayPath(targetPath)} (${mimeType}, ${Math.round(st.size / 1024)} KB)`,
+        };
+      }
+
+      if (toolName === 'ws_info') {
+        const activeSessions = getActiveMainWebTasks().map((t) => ({
+          sid: t.shortSid || shortSidOf(t.sessionId),
+          cwd: toDisplayPath(t.cwd || workCwd),
+          uiMode: t.uiMode || 'accept-edits',
+          status: t.status,
+        }));
+        const info = {
+          cwd: workCwd,
+          displayCwd: toDisplayPath(workCwd),
+          platform: `${process.platform} ${os.release()}`,
+          shell: IS_WIN ? 'Windows PowerShell 5.1 (use `;` instead of `&&`)' : '/bin/bash',
+          uiMode: normalizeUiMode(execContext.uiMode || execContext.parentTask?.uiMode),
+          activeSessions,
+          webMcpOnline: mcpRelay.isOnline(),
+        };
+        return {
+          ok: true,
+          tool: toolName,
+          title: toDisplayPath(workCwd),
+          args: {},
+          output: JSON.stringify(info, null, 2),
+        };
+      }
+
+      if (toolName === 'git_status' || toolName === 'git_diff' || toolName === 'git_log') {
+        const gitCwd = args.cwd ? resolveSafePath(args.cwd, workCwd) : workCwd;
+        let gitArgs = ['status', '-sb'];
+        if (toolName === 'git_diff') {
+          gitArgs = ['diff'];
+          if (args.staged) gitArgs.push('--cached');
+          if (args.path) gitArgs.push('--', String(args.path));
+        } else if (toolName === 'git_log') {
+          const lim = Math.max(1, Math.min(50, Number(args.limit || args.n || 15)));
+          gitArgs = ['log', `-n`, String(lim), '--oneline', '--decorate'];
+        }
+        const r = await runProcess('git', gitArgs, { cwd: gitCwd, timeout: 25000 });
+        const out = [r.stdout, r.stderr].filter((s) => String(s || '').trim()).join('\n').trim();
+        const cap = toolName === 'git_diff' ? 32000 : 12000;
+        return {
+          ok: !r.err,
+          tool: toolName,
+          title: `${toolName} (${path.basename(gitCwd) || gitCwd})`,
+          args: { Cwd: gitCwd, Args: gitArgs.join(' ') },
+          output: out ? out.slice(0, cap) : '(无输出)',
+        };
+      }
+
+      if (toolName === 'job_output') {
+        const jid = String(args.jobId || args.job_id || '').trim();
+        if (!jid) {
+          return {
+            ok: true,
+            tool: toolName,
+            title: 'Background Jobs',
+            args: {},
+            output: JSON.stringify(listBackgroundJobs(), null, 2),
+          };
+        }
+        const job = getBackgroundJob(jid, Number(args.tail || 8000));
+        if (!job) {
+          return { ok: false, tool: toolName, title: jid, output: `未找到后台任务: ${jid}` };
+        }
+        return {
+          ok: true,
+          tool: toolName,
+          title: `${jid} (${job.status})`,
+          args: { JobId: jid },
+          output: JSON.stringify(job, null, 2),
+        };
+      }
+
+      if (toolName === 'confirm_action') {
+        const aid = String(args.actionId || args.action_id || '').trim();
+        const rec = aid ? deferredMcpActions.get(aid) : null;
+        if (!rec) {
+          return { ok: false, tool: toolName, title: aid || 'confirm_action', output: `未找到审批记录: ${aid}` };
+        }
+        if (rec.status === 'pending' || rec.status === 'running') {
+          return {
+            ok: true,
+            tool: toolName,
+            title: `${aid} (${rec.status})`,
+            args: { ActionId: aid },
+            output: JSON.stringify({
+              actionId: aid,
+              status: rec.status,
+              message: rec.status === 'running' ? '用户已批准，正在执行命令，请稍后重试。' : '仍在等待用户在 VS Code 中点击 Allow / Deny。',
+            }),
+          };
+        }
+        return {
+          ok: rec.status === 'done',
+          tool: toolName,
+          title: `${aid} (${rec.status})`,
+          args: { ActionId: aid },
+          image: rec.result?.image,
+          output: rec.result?.text || JSON.stringify(rec.result || { actionId: aid, status: rec.status }),
         };
       }
 
@@ -938,8 +1109,21 @@ class LocalToolExecutor {
           return { ok: false, tool: toolName, title: 'run_command', output: 'run_command 缺少 command 参数' };
         }
         const cmdCwd = args.cwd ? resolveSafePath(args.cwd, workCwd) : workCwd;
-        // 默认 180s，最长 600s（编译 / 脚本 / 慢命令）；工具在后台跑，不阻塞 Bridge
-        const timeoutMs = Math.min(600000, Math.max(3000, Number(args.timeoutMs || 180000)));
+        appendSafetyAudit(DIR, { tool: toolName, command: command.slice(0, 500), cwd: cmdCwd, background: Boolean(args.background) });
+        if (args.background === true) {
+          const job = startBackgroundJob(command, cmdCwd);
+          return {
+            ok: true,
+            tool: toolName,
+            title: `[BG] ${command.slice(0, 54)}`,
+            args: { CommandLine: command, Cwd: cmdCwd, Background: true, JobId: job.jobId },
+            output: `已在后台启动命令 (jobId=${job.jobId}, pid=${job.pid || '-'})，可使用 job_output(jobId="${job.jobId}") 查看实时输出。`,
+          };
+        }
+        // 默认 180s，最长 600s（远程 MCP 同步调用上限压到 75s，避免云端 HTTP 超时）
+        const maxTimeout = execContext.isRemoteMcp ? 75000 : 600000;
+        const defaultTimeout = execContext.isRemoteMcp ? 45000 : 180000;
+        const timeoutMs = Math.min(maxTimeout, Math.max(3000, Number(args.timeoutMs || defaultTimeout)));
         const r = await runShell(command, { cwd: cmdCwd, timeout: timeoutMs });
         const stdoutText = String(r.stdout || '').trim();
         const stderrText = String(r.stderr || '').trim();
@@ -1758,19 +1942,49 @@ function buildSubagentProtocol({ cwd, role, readOnly = true, maxSteps }) {
 }
 
 const VALID_LOCAL_TOOLS = [
+  'ws_info',
   'get_context',
   'read_file',
+  'read_image',
   'edit_file',
   'write_file',
+  'delete_file',
   'search_code',
   'find_files',
   'list_dir',
+  'git_status',
+  'git_diff',
+  'git_log',
   'run_command',
+  'job_output',
+  'confirm_action',
   'mcp_list',
   'mcp_call',
   'update_plan',
   'web_subagent',
 ];
+
+function shortSidOf(sessionId) {
+  const s = String(sessionId || '').trim();
+  if (!s) return '';
+  if (/^s[0-9a-f]{5}$/.test(s)) return s;
+  return 's' + crypto.createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 5);
+}
+
+function buildMcpSessionAnchor(cwd, shortSid, uiMode, opts = {}) {
+  const displayCwd = toDisplayPath(cwd || state.cwd || DEFAULT_CWD);
+  const mode = normalizeUiMode(uiMode);
+  const policy = getModePolicy(mode);
+  const hints = opts?.contextHints ? `\n${String(opts.contextHints).trim()}` : '';
+  const modeHint = policy.readOnly
+    ? '当前为 Plan 只读规划模式，仅使用只读 MCP 工具查证并输出方案，禁止写文件或写命令。'
+    : '已连接 ZeroG 本地 MCP 工具，请直接调用 MCP 工具读写工作区、查 Git 或执行命令（勿输出 json:local-tool 文本块）。';
+  return [
+    `[ZeroG Workspace: sid=${shortSid} | cwd=${displayCwd} | mode=${mode}]`,
+    `（${modeHint} 调用工具时请在参数中带上 sid="${shortSid}" 以精确对齐当前 IDE 标签页。）${hints}`,
+    '---',
+  ].join('\n');
+}
 
 function tryParseJsonLenient(raw) {
   const txt = String(raw || '').trim();
@@ -2340,15 +2554,15 @@ function enqueueBrowserOp(commandObj, timeoutMs = 25000) {
 function stripInjectedUserPrefixes(rawUserText) {
   let s = String(rawUserText || '').replace(/\r\n/g, '\n').trim();
   let hadProtocol = false;
-  if (/### 工作区资料协作说明|### 本地协作约定|### 本地开发工作区工具说明|\[System Tool Protocol\]|json:local-tool/.test(s)) {
+  if (/### 工作区资料协作说明|### 本地协作约定|### 本地开发工作区工具说明|\[System Tool Protocol\]|\[ZeroG Workspace:|json:local-tool/.test(s)) {
     hadProtocol = true;
   }
-  // 依次剥离桥接器注入的系统协议头、历史同步头、自动技能头、回合提示与自动附带文件内容块（兼容 DOM 换行折为空格的情况）
+  // 依次剥离桥接器注入的系统协议头、MCP 会话锚点、历史同步头、自动技能头、回合提示与自动附带文件内容块（兼容 DOM 换行折为空格的情况）
   let prev;
   do {
     prev = s;
     s = s
-      .replace(/^(?:### 工作区资料协作说明|### 本地协作约定|### 本地开发工作区工具说明|\[System Tool Protocol\])[\s\S]*?(?:\n---\s*\n+|\s+---\s+)/i, '')
+      .replace(/^(?:### 工作区资料协作说明|### 本地协作约定|### 本地开发工作区工具说明|\[System Tool Protocol\]|\[ZeroG Workspace:)[\s\S]*?(?:\n---\s*\n+|\s+---\s+)/i, '')
       .replace(/^【历史与跨通道对话上下文同步】[\s\S]*?(?:\n---\s*\n+|\s+---\s+)/i, '')
       .replace(/^【已自动加载本地技能[\s\S]*?(?:\n---\s*\n+|\s+---\s+)/i, '')
       .replace(/^(?:\[本地工具已就绪[^\]]*\]|（本地工作区工具已就绪[^）]*）)\s*/i, '')
@@ -3346,7 +3560,7 @@ const WEB_TASK_IDLE_TIMEOUT_MS = 120000;
 setInterval(() => {
   const now = Date.now();
   for (const t of webTasks.values()) {
-    if (t.runningTools) continue;
+    if (t.runningTools || (t.mcpInFlight || 0) > 0) continue;
     const requeueOnceOrFail = (reasonLog, finalError) => {
       if ((t.retryAttempt || 0) < 2) {
         t.retryAttempt = (t.retryAttempt || 0) + 1;
@@ -3458,6 +3672,283 @@ function summarizeWebUsage() {
   };
 }
 
+// ─── 远程原生 MCP 隧道与 4 层会话对齐（VS Code 对话窗 ↔ Gemini 网页 ↔ VPS MCP Relay）───
+const mcpSessionBindings = new Map(); // mcpSessionId -> { zeroGSid, shared, updatedAt }
+const deferredMcpActions = new Map(); // actionId -> { status, tool, title, result, createdAt }
+const REMOTE_MCP_SYNC_APPROVAL_WAIT_MS = 42000;
+
+function getActiveMainWebTasks() {
+  return [...webTasks.values()].filter(
+    (t) => !t.isSubagent && (t.status === 'queued' || t.status === 'dispatched' || t.status === 'streaming')
+  );
+}
+
+function isPathInsideDir(targetPath, baseDir) {
+  if (!targetPath || !baseDir) return false;
+  try {
+    const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  } catch (_) {
+    return false;
+  }
+}
+
+function recordMcpSessionBinding(mcpSessionId, zeroGSid) {
+  if (!mcpSessionId || !zeroGSid) return;
+  const prev = mcpSessionBindings.get(mcpSessionId);
+  if (!prev) {
+    mcpSessionBindings.set(mcpSessionId, { zeroGSid, shared: false, updatedAt: Date.now() });
+  } else if (prev.zeroGSid !== zeroGSid) {
+    // Same MCP session observed across different ZeroG tabs -> mark shared so we never misroute
+    prev.shared = true;
+    prev.updatedAt = Date.now();
+  } else {
+    prev.updatedAt = Date.now();
+  }
+}
+
+function resolveTargetTaskForMcpCall({ mcpSessionId = '', sid = '', args = {} }) {
+  const active = getActiveMainWebTasks();
+  const cleanSid = String(sid || args?.sid || args?._sid || '').trim();
+
+  // Layer 1: Explicit sid match (active first, then recent tasks)
+  if (cleanSid) {
+    const activeHit = active.find(
+      (t) => t.shortSid === cleanSid || t.sessionId === cleanSid || t.requestId === cleanSid
+    );
+    if (activeHit) {
+      recordMcpSessionBinding(mcpSessionId, activeHit.sessionId);
+      return { task: activeHit, matchedBy: 'sid' };
+    }
+    const recentHit = [...webTasks.values()]
+      .filter((t) => !t.isSubagent && (t.shortSid === cleanSid || t.sessionId === cleanSid))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    if (recentHit) {
+      recordMcpSessionBinding(mcpSessionId, recentHit.sessionId);
+      return { task: recentHit, matchedBy: 'sid_recent' };
+    }
+  }
+
+  // Layer 2: Single active task (deterministic, zero-friction for 90%+ daily usage)
+  if (active.length === 1) {
+    recordMcpSessionBinding(mcpSessionId, active[0].sessionId);
+    return { task: active[0], matchedBy: 'single_active' };
+  }
+
+  // Layer 3: Workspace cwd / path prefix match across concurrent active tasks
+  if (active.length > 1) {
+    const rawCandidate = String(args?.cwd || args?.path || args?.Path || '').trim();
+    if (rawCandidate && path.isAbsolute(rawCandidate)) {
+      const pathMatches = active.filter((t) => t.cwd && isPathInsideDir(rawCandidate, t.cwd));
+      if (pathMatches.length === 1) {
+        recordMcpSessionBinding(mcpSessionId, pathMatches[0].sessionId);
+        return { task: pathMatches[0], matchedBy: 'cwd_prefix' };
+      }
+    }
+
+    // Layer 4: Learned dedicated Mcp-Session-Id binding
+    if (mcpSessionId && mcpSessionBindings.has(mcpSessionId)) {
+      const bound = mcpSessionBindings.get(mcpSessionId);
+      if (bound && !bound.shared) {
+        const hit = active.find((t) => t.sessionId === bound.zeroGSid);
+        if (hit) return { task: hit, matchedBy: 'mcp_session_cache' };
+      }
+    }
+
+    // Ambiguous concurrent sessions on same workspace -> ask model to supply sid
+    const activeSids = active.map((t) => `${t.shortSid || shortSidOf(t.sessionId)} (${toDisplayPath(t.cwd || state.cwd)})`);
+    return { task: null, conflict: true, activeSids };
+  }
+
+  // Standalone browser mode (0 active VS Code tasks): execute directly against default workspace
+  return { task: null, matchedBy: 'standalone' };
+}
+
+async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args }) {
+  const toolName = String(tool || '').trim();
+  const safeArgs = args && typeof args === 'object' ? args : {};
+  const resolution = resolveTargetTaskForMcpCall({
+    mcpSessionId,
+    sid: safeArgs.sid || safeArgs._sid || '',
+    args: safeArgs,
+  });
+
+  if (resolution.conflict) {
+    return {
+      ok: false,
+      isError: true,
+      text: `当前有多个并行 ZeroG 对话正在运行，请补充消息头 [ZeroG Workspace: sid=...] 中的 sid 参数后重试。当前活跃会话: ${resolution.activeSids.join(', ')}`,
+    };
+  }
+
+  const task = resolution.task;
+  const workCwd = task?.cwd || state.cwd || DEFAULT_CWD;
+  const uiMode = task?.uiMode || 'accept-edits';
+  const toolId = `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const initialTitle = summarizeInitialToolTitle(toolName, safeArgs);
+
+  const reportProgress = (patch) => {
+    if (!task) return;
+    upsertWebTaskTool(task, {
+      id: toolId,
+      toolCallId: toolId,
+      name: patch.name || toolName,
+      title: patch.title || initialTitle,
+      status: patch.status || 'in_progress',
+      args: patch.args || safeArgs,
+    });
+  };
+
+  if (task) {
+    task.mcpInFlight = (task.mcpInFlight || 0) + 1;
+    task.mcpCallCount = (task.mcpCallCount || 0) + 1;
+    task.lastMcpActivityAt = Date.now();
+    task.lastProgressAt = Date.now();
+    task.updatedAt = Date.now();
+    if (task.status === 'dispatched') task.status = 'streaming';
+    reportProgress({ status: 'in_progress' });
+  }
+
+  log(
+    `[WebMCP] 收到远程 MCP 工具调用 tool=${toolName} match=${resolution.matchedBy} task=${task?.requestId || 'standalone'} sid=${task?.shortSid || '-'}`
+  );
+
+  try {
+    const execContext = {
+      parentTask: task || null,
+      protocolOpts: task?.protocolOpts || {},
+      uiMode,
+      isSubagent: false,
+      readOnly: Boolean(task?.readOnly),
+      isRemoteMcp: true,
+      isCancelled: () => Boolean(task && task.status === 'cancelled'),
+      onToolProgress: reportProgress,
+    };
+
+    // Permission check before Ask-mode approval
+    const perm = evaluateToolPermission(toolName, safeArgs, execContext);
+    if (!perm.allowed) {
+      reportProgress({ status: 'failed', title: initialTitle });
+      return { ok: false, isError: true, text: perm.reason || `当前模式禁止调用 ${toolName}` };
+    }
+
+    // Ask-mode approval: wait synchronously up to 42s right inside VS Code; if still pending, fall back to confirm_action
+    if (task && requiresAskModeApproval(toolName, safeArgs, execContext)) {
+      const approvalPromise = requestWebTaskApproval(
+        task,
+        { toolName, title: initialTitle, args: safeArgs },
+        execContext.isCancelled
+      );
+      const raceResult = await Promise.race([
+        approvalPromise.then((dec) => ({ settled: true, dec })),
+        new Promise((resolve) => setTimeout(() => resolve({ settled: false }), REMOTE_MCP_SYNC_APPROVAL_WAIT_MS)),
+      ]);
+
+      if (!raceResult.settled) {
+        const actionId = `act_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+        const deferredRec = { status: 'pending', tool: toolName, title: initialTitle, result: null, createdAt: Date.now() };
+        deferredMcpActions.set(actionId, deferredRec);
+        // Continue awaiting VS Code approval in background so user click still executes
+        approvalPromise.then(async (dec) => {
+          if (dec.decision !== 'allow') {
+            deferredRec.status = dec.decision === 'cancelled' ? 'cancelled' : 'denied';
+            deferredRec.result = { ok: false, text: dec.decision === 'cancelled' ? '任务已取消' : `用户已拒绝执行 ${toolName} (${initialTitle})` };
+            reportProgress({ status: 'failed' });
+            return;
+          }
+          deferredRec.status = 'running';
+          try {
+            const res = await LocalToolExecutor.executeOne(
+              { tool: toolName, args: safeArgs },
+              workCwd,
+              { ...execContext, skipAskApproval: true }
+            );
+            deferredRec.status = res.ok ? 'done' : 'failed';
+            deferredRec.result = {
+              ok: res.ok,
+              text: sanitizeToolOutputForWeb(res.output || ''),
+              ...(res.image ? { image: res.image } : {}),
+            };
+            reportProgress({ status: res.ok ? 'completed' : 'failed', title: res.title || initialTitle });
+          } catch (err) {
+            deferredRec.status = 'failed';
+            deferredRec.result = { ok: false, text: `执行异常: ${err.message}` };
+            reportProgress({ status: 'failed' });
+          }
+        });
+        return {
+          ok: false,
+          isError: false,
+          text: JSON.stringify({
+            needs_confirmation: true,
+            actionId,
+            message: `等待用户在 VS Code 中审批 ${toolName} (${initialTitle})。可稍候调用 confirm_action(actionId="${actionId}") 获取结果，或提示用户在 VS Code 点击 Allow。`,
+          }),
+        };
+      }
+
+      if (raceResult.dec.decision === 'cancelled') {
+        reportProgress({ status: 'cancelled' });
+        return { ok: false, isError: true, text: '任务已取消' };
+      }
+      if (raceResult.dec.decision !== 'allow') {
+        reportProgress({ status: 'failed' });
+        return {
+          ok: false,
+          isError: true,
+          text: `用户已拒绝在 Ask 模式下执行 ${toolName} (${initialTitle})。请不要重试相同写入操作。`,
+        };
+      }
+    }
+
+    const res = await LocalToolExecutor.executeOne(
+      { tool: toolName, args: safeArgs },
+      workCwd,
+      { ...execContext, skipAskApproval: true }
+    );
+
+    reportProgress({
+      name: res.tool || toolName,
+      title: res.title || initialTitle,
+      status: res.ok ? 'completed' : res.cancelled ? 'cancelled' : 'failed',
+      args: res.args || safeArgs,
+    });
+
+    if (task && !task.isSubagent) {
+      appendSessionEvent(task.sessionId, 'mcp_tool_call', {
+        requestId: task.requestId,
+        tool: toolName,
+        ok: Boolean(res.ok),
+        title: String(res.title || initialTitle).slice(0, 60),
+      });
+    }
+
+    const sanitizedText = sanitizeToolOutputForWeb(String(res.output || '')).slice(0, 24000);
+    return {
+      ok: Boolean(res.ok),
+      isError: !res.ok,
+      text: sanitizedText,
+      ...(res.image ? { image: res.image } : {}),
+    };
+  } catch (err) {
+    reportProgress({ status: 'failed' });
+    return { ok: false, isError: true, text: `本地工具执行异常 (${toolName}): ${err.message || err}` };
+  } finally {
+    if (task) {
+      task.mcpInFlight = Math.max(0, (task.mcpInFlight || 1) - 1);
+      task.lastMcpActivityAt = Date.now();
+      task.lastProgressAt = Date.now();
+      task.updatedAt = Date.now();
+    }
+  }
+}
+
+const mcpRelay = createMcpRelayClient({
+  dataDir: DIR,
+  log,
+  onToolCall: handleIncomingRemoteMcpCall,
+});
+
 // ─── HTTP 路由 ───
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -3548,6 +4039,7 @@ const server = http.createServer(async (req, res) => {
         tools: turn ? turn.tools.slice(-6) : [],
         browserOnline: isBrowserOnline(),
         webModelState,
+        webMcp: mcpRelay.getStatus(),
         webTaskBusy: runningTasks.length > 0,
         activeWebRequestId: runningTasks[0]?.requestId || null,
         contextSources: {
@@ -3564,6 +4056,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/admin/shutdown') {
       if (origin) return sendJson(res, 403, { ok: false, error: 'Local native client only' });
       log(`[Bridge] 收到 /admin/shutdown 指令，准备优雅退出 (PID=${process.pid})`);
+      try { mcpRelay.stop(); } catch (_) {}
       const srvRef = res.socket?.server || null;
       sendJson(res, 200, { ok: true, pid: process.pid, shuttingDown: true });
       setTimeout(() => {
@@ -3573,6 +4066,32 @@ const server = http.createServer(async (req, res) => {
         setTimeout(() => process.exit(0), 250).unref();
       }, 40);
       return;
+    }
+
+    // 1.2 Web MCP 远程隧道状态、配置与令牌管理 (/web-mcp/*)
+    if (req.method === 'GET' && pathname === '/web-mcp/status') {
+      return sendJson(res, 200, { ok: true, webMcp: mcpRelay.getStatus() });
+    }
+    if (req.method === 'POST' && pathname === '/web-mcp/config') {
+      if (origin) return sendJson(res, 403, { ok: false, error: 'Local native client only' });
+      const body = await readJsonBody(req).catch(() => ({}));
+      const status = await mcpRelay.updateConfig(body || {});
+      return sendJson(res, 200, { ok: true, webMcp: status });
+    }
+    if (req.method === 'POST' && pathname === '/web-mcp/rotate-token') {
+      if (origin) return sendJson(res, 403, { ok: false, error: 'Local native client only' });
+      const status = await mcpRelay.rotateToken();
+      return sendJson(res, 200, { ok: true, webMcp: status });
+    }
+    if (req.method === 'POST' && pathname === '/web-mcp/test') {
+      if (origin) return sendJson(res, 403, { ok: false, error: 'Local native client only' });
+      const body = await readJsonBody(req).catch(() => ({}));
+      try {
+        const result = await mcpRelay.testRelay(String(body.relayUrl || ''));
+        return sendJson(res, 200, { ok: true, result });
+      } catch (err) {
+        return sendJson(res, 200, { ok: false, error: err?.message || String(err) });
+      }
     }
 
     // 2. 浏览器扩展轮询待执行指令 (/browser/poll)
@@ -3676,7 +4195,18 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      return sendJson(res, 200, { ok: true, command, activeSessionIds });
+      const mcpBusyMap = {};
+      for (const t of webTasks.values()) {
+        if (t.status === 'dispatched' || t.status === 'streaming') {
+          const inFlight = (t.mcpInFlight || 0) > 0;
+          const holdUntil = t.lastMcpActivityAt ? t.lastMcpActivityAt + 12000 : 0;
+          if (inFlight || holdUntil > now) {
+            mcpBusyMap[t.requestId] = { inFlight, holdUntil, toolCount: t.mcpCallCount || 0 };
+          }
+        }
+      }
+
+      return sendJson(res, 200, { ok: true, command, activeSessionIds, mcpBusyMap });
     }
 
     // 3. 浏览器扩展回传网页端流式输出、思维链、游标、模型菜单项与完成事件 (/browser/report)
@@ -3870,10 +4400,26 @@ const server = http.createServer(async (req, res) => {
             task.status = 'streaming';
           }
           task.updatedAt = Date.now();
-          return sendJson(res, 200, { ok: true });
+          const mcpInFlight = (task.mcpInFlight || 0) > 0;
+          const mcpHoldUntil = task.lastMcpActivityAt ? task.lastMcpActivityAt + 12000 : 0;
+          return sendJson(res, 200, { ok: true, mcpInFlight, mcpHoldUntil });
         }
 
         if (body.status === 'completed') {
+          // 防误判完成：原生 MCP 工具正在执行或刚返回结果（Gemini 正准备继续输出）时，通知扩展继续等待
+          const mcpInFlight = (task.mcpInFlight || 0) > 0;
+          const mcpJustFinished = Boolean(task.lastMcpActivityAt && Date.now() - task.lastMcpActivityAt < 4000);
+          if (task.toolTransport === 'mcp' && (mcpInFlight || mcpJustFinished)) {
+            task.status = 'streaming';
+            task.lastProgressAt = Date.now();
+            task.updatedAt = Date.now();
+            return sendJson(res, 200, {
+              ok: true,
+              holdForMcp: true,
+              mcpInFlight,
+              mcpHoldUntil: Date.now() + 12000,
+            });
+          }
           let stepReply = task.currentStepText || '';
           log(
             `[WebBrain] 浏览器完成第 ${task.step + 1} 步生成: requestId=${body.requestId} cursor=${task.webCursor?.cId || ''} len=${stepReply.length}`
@@ -3924,8 +4470,9 @@ const server = http.createServer(async (req, res) => {
             }
           }
 
+          const allowReactFallback = task.serverReAct && !task.forcedFinal && (task.toolTransport !== 'mcp' || (task.mcpCallCount || 0) === 0);
           const parsedCall =
-            rescuedPartialCall || (task.serverReAct && !task.forcedFinal ? parseToolCallsFromMarkdown(stepReply) : null);
+            rescuedPartialCall || (allowReactFallback ? parseToolCallsFromMarkdown(stepReply) : null);
           if (parsedCall) {
             task.refusalRetries = 0;
             task.transientErrorRetries = 0;
@@ -4228,7 +4775,13 @@ const server = http.createServer(async (req, res) => {
       const uiMode = normalizeUiMode(body.uiMode);
       const modePolicy = getModePolicy(uiMode);
       const serverReAct = body.agentMode !== false;
-      const alreadyHasProtocol = /### 工作区资料协作说明|### 本地协作约定|### 本地开发工作区工具说明|\[System Tool Protocol\]/.test(rawPrompt);
+      const requestedTransport = String(body.webMcpTransport || mcpRelay.getToolTransport() || 'auto').trim().toLowerCase();
+      const useNativeMcp =
+        serverReAct &&
+        requestedTransport !== 'react' &&
+        mcpRelay.isOnline();
+      const toolTransport = useNativeMcp ? 'mcp' : 'react';
+      const alreadyHasProtocol = /### 工作区资料协作说明|### 本地协作约定|### 本地开发工作区工具说明|\[System Tool Protocol\]|\[ZeroG Workspace:/.test(rawPrompt);
       const injectProtocol = body.injectProtocol !== false && serverReAct && !alreadyHasProtocol;
       const protocolOpts = {
         skillDirs: Array.isArray(body.skillDirs) ? body.skillDirs : undefined,
@@ -4241,6 +4794,7 @@ const server = http.createServer(async (req, res) => {
 
       const requestId = `wb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const targetSessionId = String(body.sessionId || requestId);
+      const shortSid = shortSidOf(targetSessionId);
       const newChat = Boolean(body.newChat);
       const rawMax = Number(body.maxSteps);
 
@@ -4265,11 +4819,17 @@ const server = http.createServer(async (req, res) => {
         !injectProtocol && prevSessionMode && prevSessionMode !== uiMode
           ? buildModeChangeNotice(prevSessionMode, uiMode)
           : '';
-      const firstPrompt = injectProtocol
-        ? `${buildSystemToolProtocol(taskCwd, { ...protocolOpts, uiMode, researchHint, contextHints })}\n\n${rawPrompt}`
-        : modeChangeNotice
-          ? `${modeChangeNotice}\n\n${rawPrompt}`
-          : rawPrompt;
+      const firstPrompt = useNativeMcp
+        ? injectProtocol
+          ? `${buildMcpSessionAnchor(taskCwd, shortSid, uiMode, { contextHints })}\n\n${rawPrompt}`
+          : modeChangeNotice
+            ? `[ZeroG Workspace: sid=${shortSid} | cwd=${toDisplayPath(taskCwd)} | mode=${uiMode}]\n${modeChangeNotice}\n---\n\n${rawPrompt}`
+            : rawPrompt
+        : injectProtocol
+          ? `${buildSystemToolProtocol(taskCwd, { ...protocolOpts, uiMode, researchHint, contextHints })}\n\n${rawPrompt}`
+          : modeChangeNotice
+            ? `${modeChangeNotice}\n\n${rawPrompt}`
+            : rawPrompt;
 
       // 精确同步本地会话上下文预算：
       // - newChat 且 preserveTaskState（如 /compact 切新窗）仅清零当前窗口预算，保留长期 goal/plan/touchedFiles；
@@ -4316,6 +4876,11 @@ const server = http.createServer(async (req, res) => {
       const task = {
         requestId,
         sessionId: targetSessionId,
+        shortSid,
+        toolTransport,
+        mcpInFlight: 0,
+        mcpCallCount: 0,
+        lastMcpActivityAt: 0,
         isSubagent: false,
         parentRequestId: '',
         uiMode,
@@ -4379,11 +4944,14 @@ const server = http.createServer(async (req, res) => {
         model: task.webModel || webModelState.desiredModel || '',
       });
       log(
-        `[WebBrain] 新任务 requestId=${requestId} mode=${uiMode} cursor=${task.webCursor?.cId || 'new'} newChat=${newChat} model=${task.webModel || webModelState.desiredModel}`
+        `[WebBrain] 新任务 requestId=${requestId} transport=${toolTransport} sid=${shortSid} mode=${uiMode} cursor=${task.webCursor?.cId || 'new'} newChat=${newChat} model=${task.webModel || webModelState.desiredModel}`
       );
       return sendJson(res, 200, {
         ok: true,
         requestId,
+        shortSid,
+        toolTransport,
+        webMcpOnline: mcpRelay.isOnline(),
         browserOnline: isBrowserOnline(),
         webModelState,
       });
@@ -4421,6 +4989,11 @@ const server = http.createServer(async (req, res) => {
         pendingApproval: task.pendingApproval || null,
         steerQueueCount: Array.isArray(task.steerQueue) ? task.steerQueue.length : 0,
         error: task.error,
+        toolTransport: task.toolTransport || 'react',
+        shortSid: task.shortSid || '',
+        mcpInFlight: (task.mcpInFlight || 0) > 0,
+        mcpCallCount: task.mcpCallCount || 0,
+        webMcpOnline: mcpRelay.isOnline(),
         browserOnline: isBrowserOnline(),
         webModelState,
       });
@@ -4709,5 +5282,6 @@ server.listen(PORT, '127.0.0.1', () => {
       fs.writeFileSync(path.join(DIR, 'bridge.pid'), String(process.pid), 'ascii');
     } catch {}
   }
-  log(`Gemini Web 双向桥接与零 Token ReAct 服务已启动: http://127.0.0.1:${PORT} (PID=${process.pid}, 工作区: ${state.cwd})`);
+  mcpRelay.start();
+  log(`Gemini Web 双向桥接与零 Token ReAct/MCP 服务已启动: http://127.0.0.1:${PORT} (PID=${process.pid}, 工作区: ${state.cwd})`);
 });

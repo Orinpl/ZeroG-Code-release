@@ -4,11 +4,18 @@
 export const VALID_UI_MODES = ['plan', 'default', 'accept-edits', 'auto'];
 
 export const READ_ONLY_TOOLS = new Set([
+  'ws_info',
   'get_context',
   'read_file',
+  'read_image',
   'search_code',
   'find_files',
   'list_dir',
+  'git_status',
+  'git_diff',
+  'git_log',
+  'job_output',
+  'confirm_action',
   'mcp_list',
   'web_subagent',
   'update_plan',
@@ -17,6 +24,7 @@ export const READ_ONLY_TOOLS = new Set([
 export const WRITE_TOOLS = new Set([
   'edit_file',
   'write_file',
+  'delete_file',
 ]);
 
 export const MODE_POLICIES = {
