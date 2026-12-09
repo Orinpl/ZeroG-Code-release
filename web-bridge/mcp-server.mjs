@@ -1,7 +1,7 @@
 // 标准 stdio MCP Server：将浏览器 gemini.google.com 封装为 MCP 工具
 // 提供工具：
 //   1. gemini_web_ask: 单轮向网页版 Gemini 提问（支持 newChat、model、effort）
-//   2. gemini_web_agent: 多步零 Token ReAct Agent 模式（自动读写本地代码库并返回最终结论）
+//   2. gemini_web_agent: 原生 Web MCP Agent 模式（通过 Web MCP 隧道自动读写本地代码库并返回最终结论）
 
 import http from 'node:http';
 import { createInterface } from 'node:readline';
@@ -106,7 +106,7 @@ const TOOLS = [
   {
     name: 'gemini_web_agent',
     description:
-      '将复杂代码查询、修改或分析任务交给浏览器 gemini.google.com 外置大脑执行（内置多步零 Token 本地工具 ReAct 循环，支持自动调用 read_file / search_code / list_dir / edit_file / write_file / run_command）。',
+      '将复杂代码查询、修改或分析任务交给浏览器 gemini.google.com 外置大脑执行（通过原生 Web MCP 通道自动调用 read_file / search_code / list_dir / edit_file / write_file / run_command）。',
     inputSchema: {
       type: 'object',
       properties: {

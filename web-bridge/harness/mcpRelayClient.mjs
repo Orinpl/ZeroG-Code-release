@@ -27,22 +27,45 @@ const READ_ONLY_ANNOTATIONS = {
   openWorldHint: false,
 };
 
+export const MCP_INSTRUCTIONS = [
+  'ZeroG Web MCP connects you directly to the user\'s local IDE workspace and Chatbot-Harness governance layer.',
+  '1. Session Alignment: If the user message starts with [ZeroG Workspace: sid=...], pass that exact `sid` in every tool call so tool cards, cwd, permissions, and task state align with the active IDE tab.',
+  '2. Harness Bootstrap (Rules, Skills, Memory & Modes): Before editing code, debugging, reviewing, or running project workflows, call `get_context(kind="bootstrap", prompt="<user task>", includeContent=true)` ONCE to load active always-apply rules, prompt-matched skills (SKILL.md), memory, mode policy, and current task state in a single call. Follow all active rules and matched skill SOPs strictly.',
+  '3. No Redundant Context Calls: Never repeat identical `get_context` or `ws_info` calls within the same turn; use `read_file` or `get_context(kind="skills"|"rules"|"memory", query="...", includeContent=true)` only when you need a specific file.',
+  '4. Safety & Built-In Tools: Prefer built-in tools (`read_file`, `edit_file`, `write_file`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands — writes auto-create pre-write snapshots and soft-delete trash backups. Respect Plan/Ask/Accept-Edits/Auto mode boundaries.',
+  '5. Multi-Step Harness Workflow: Use `update_plan` to track multi-step plans & key findings; use `web_subagent` (`role="researcher"|"reviewer"|"planner"`) for parallel read-only cross-module research; use `run_command(background=true)` + `job_output` for long builds/servers.',
+  '6. Live Directives: If a tool result appends a mid-turn user steering block (`### 用户中途补充指令`), circuit-breaker warning (`⚠️ 熔断提示`), or `needs_confirmation` (`actionId` -> poll `confirm_action`), prioritize and obey it immediately.',
+  '7. Code Location Output Format (CRITICAL for IDE Click-to-Jump): NEVER emit Markdown hyperlinks like `[file:line](relative/path#L123)` or `[file:line](file:///...)` for local workspace files — Gemini Web rewrites relative links into `https://www.google.com/search?q=...` which breaks IDE navigation. ALWAYS cite local files and line numbers using inline backticks with the workspace-relative path (or exact forward-slash path returned by tools): `` `path/to/file.ext:123` ``, `` `path/to/file.ext:123-145` ``, or `` `path/to/file.ext` ``. ZeroG Code automatically turns backticked `path:line` tokens into clickable blue links that jump directly to the exact line in VS Code.',
+].join('\n');
+
 export const MCP_TOOL_SCHEMAS = [
   {
     name: 'ws_info',
-    description: 'Return active workspace path, available ZeroG sessions (sid), OS/shell info, and current permission mode.',
+    description: 'Return active workspace path, OS/shell info, current permission mode policy, and a Harness summary (always-apply rules, skills/memory counts, enabled MCP servers, task state).',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: 'object', properties: { sid: SID_PROP } },
   },
   {
     name: 'get_context',
-    description: 'Read local ZeroG workspace context indices: project rules, memory notes, installed skills, or custom tool/MCP index.',
+    description: 'ZeroG Harness context loader: use kind="bootstrap" with prompt + includeContent=true ONCE per task to fetch active always-apply rules, matched skills, memory, mode policy, and task state in one call; or query specific rules/skills/memory/index/task.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['rules', 'memory', 'skills', 'index', 'all'], description: 'Context category to query (default: all).' },
-        query: { type: 'string', description: 'Optional keyword filter.' },
+        kind: {
+          type: 'string',
+          enum: ['bootstrap', 'rules', 'skills', 'memory', 'index', 'task', 'all'],
+          description: 'Context category: "bootstrap" (recommended one-shot full Harness bundle), "rules", "skills", "memory", "index", "task" (session goal/plan/budget), or "all".',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Current user task/question for automatic relevance routing of rules, skills, and memory (recommended with kind="bootstrap").',
+        },
+        query: { type: 'string', description: 'Optional keyword or exact rule/skill name filter.' },
+        includeContent: {
+          type: 'boolean',
+          description: 'When true, inline neutralized rule bodies, matched SKILL.md SOPs, or memory notes directly (defaults to true for kind="bootstrap").',
+        },
         sid: SID_PROP,
       },
     },
@@ -231,7 +254,7 @@ export const MCP_TOOL_SCHEMAS = [
   },
   {
     name: 'update_plan',
-    description: 'Update the live task plan / checklist displayed in the ZeroG Code IDE panel.',
+    description: 'Update the live Harness task state machine (goal, checklist steps, key findings) displayed in the ZeroG Code IDE panel and persisted across window rollovers.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -245,11 +268,16 @@ export const MCP_TOOL_SCHEMAS = [
               id: { type: 'string' },
               title: { type: 'string' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+              evidence: { type: 'string' },
             },
             required: ['title', 'status'],
           },
         },
+        stepId: { type: 'string', description: 'Optional single step id to update incrementally.' },
+        status: { type: 'string', enum: ['pending', 'in_progress', 'completed'], description: 'New status when updating a single stepId.' },
+        evidence: { type: 'string', description: 'Short file/verification evidence for stepId.' },
         addFinding: { type: 'string', description: 'Optional key finding to record.' },
+        findings: { type: 'array', items: { type: 'string' }, description: 'Optional list of key findings to record.' },
         sid: SID_PROP,
       },
     },
@@ -283,15 +311,18 @@ export const MCP_TOOL_SCHEMAS = [
   },
   {
     name: 'web_subagent',
-    description: 'Spawn an isolated background Gemini Web research subagent tab for parallel cross-module investigation.',
+    description: 'Spawn an isolated role-based Boomerang subagent tab (researcher / reviewer / planner) for parallel cross-module investigation and structured conclusions.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
-        role: { type: 'string', description: 'Subagent role preset, e.g. researcher, reviewer, planner.' },
+        role: { type: 'string', description: 'Boomerang subagent role preset: researcher (read-only trace), reviewer (read-only audit), or planner (read-only design).' },
         task: { type: 'string', description: 'Clear investigation goal for the subagent.' },
+        cwd: { type: 'string', description: 'Optional working directory for the subagent.' },
+        model: { type: 'string', description: 'Optional lightweight web model override (defaults to 4 Hydrogen / Flash).' },
+        effort: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional thinking effort (default: low).' },
         readOnly: { type: 'boolean', description: 'Keep subagent read-only (default: true).' },
-        maxSteps: { type: 'number', description: 'Max ReAct steps (default: 4).' },
+        maxSteps: { type: 'number', description: 'Max ReAct steps (default: 3-4 by role preset).' },
         sid: SID_PROP,
       },
       required: ['task'],
@@ -319,10 +350,8 @@ function normalizeUrl(raw) {
   return s.replace(/\/+$/, '');
 }
 
-function normalizeTransport(raw) {
-  const s = String(raw || '').trim().toLowerCase();
-  if (s === 'mcp' || s === 'react') return s;
-  return 'auto';
+function normalizeTransport() {
+  return 'mcp';
 }
 
 export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
@@ -333,7 +362,7 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
   function defaultConfig() {
     return {
       enabled: false,
-      toolTransport: 'auto', // 'auto' | 'mcp' | 'react'
+      toolTransport: 'mcp',
       relayUrl: '',
       publicMcpBaseUrl: '',
       authMode: 'key', // 'key' | 'user' | 'none'
@@ -656,6 +685,7 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
         mcpToken: cfg.mcpToken,
         deviceName: cfg.deviceName || os.hostname() || 'ZeroG Desktop',
         tools: MCP_TOOL_SCHEMAS,
+        instructions: MCP_INSTRUCTIONS,
       };
       if (cfg.authMode === 'key' && cfg.accessKey) {
         regBody.accessKey = cfg.accessKey;

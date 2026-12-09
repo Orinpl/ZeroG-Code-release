@@ -34,8 +34,62 @@ export function createLoopGuardState() {
     failureStreaks: {},
     noNewReadStreak: 0,
     seenReadTargets: new Set(),
+    recentContextCalls: new Map(), // sig -> { count, at }
     triggeredCount: 0,
   };
+}
+
+function normalizeContextCallSignature(toolName, args = {}) {
+  const t = String(toolName || '').trim();
+  if (t === 'get_context') {
+    const kind = String(args.kind || args.type || args.scope || 'all').trim().toLowerCase() || 'all';
+    const query = String(args.query || args.filter || args.topic || '').trim().toLowerCase();
+    const prompt = String(args.prompt || '').trim().toLowerCase().slice(0, 120);
+    const includeContent = args.includeContent === true ? '1' : args.includeContent === false ? '0' : 'd';
+    return `get_context:${kind}:${query}:${prompt}:${includeContent}`;
+  }
+  if (t === 'ws_info') {
+    return 'ws_info';
+  }
+  return '';
+}
+
+/**
+ * 原生 MCP 防重复上下文查询守卫：
+ * 同一回合（或独立会话 3 分钟窗口）内对完全相同的 get_context / ws_info 重复调用达到 >=2 次时短路拦截，
+ * 避免模型因长上下文或输出习惯陷入 10+ 次无效重复调用循环。
+ */
+export function checkDuplicateMcpContextCall(taskOrHolder, toolName, args = {}, { windowMs = 180000 } = {}) {
+  const sig = normalizeContextCallSignature(toolName, args);
+  if (!sig || !taskOrHolder) return { blocked: false, count: 0, message: '' };
+  if (!taskOrHolder.loopGuard) taskOrHolder.loopGuard = createLoopGuardState();
+  const lg = taskOrHolder.loopGuard;
+  if (!(lg.recentContextCalls instanceof Map)) lg.recentContextCalls = new Map();
+
+  const now = Date.now();
+  const prev = lg.recentContextCalls.get(sig);
+  if (prev && now - prev.at <= windowMs) {
+    prev.count += 1;
+    prev.at = now;
+    lg.triggeredCount += 1;
+    const desc = toolName === 'get_context'
+      ? `get_context(kind="${String(args.kind || args.type || args.scope || 'all').trim() || 'all'}"${args.query ? `, query="${String(args.query).slice(0, 40)}"` : ''})`
+      : 'ws_info()';
+    return {
+      blocked: true,
+      count: prev.count,
+      sig,
+      message:
+        `[Harness 防重复拦截] 本会话已返回过完全相同的 ${desc} 结果（第 ${prev.count} 次重复调用已拦截以节省上下文）。` +
+        '请直接使用前文已获取的结果推进回答或代码操作；如需查看某条规则/技能正文，请传入具体 `query` + `includeContent: true`，或直接调用 `read_file` 读取目标文件路径。',
+    };
+  }
+  lg.recentContextCalls.set(sig, { count: 1, at: now });
+  if (lg.recentContextCalls.size > 40) {
+    const oldestKey = lg.recentContextCalls.keys().next().value;
+    if (oldestKey) lg.recentContextCalls.delete(oldestKey);
+  }
+  return { blocked: false, count: 1, sig, message: '' };
 }
 
 export function enqueueSteer(task, rawMessage) {
@@ -119,7 +173,7 @@ export function evaluateBatchLoopGuard(task, batchResults = []) {
     }
   }
 
-  const READ_TOOLS = new Set(['read_file', 'search_code', 'find_files', 'list_dir']);
+  const READ_TOOLS = new Set(['read_file', 'search_code', 'find_files', 'list_dir', 'get_context', 'ws_info']);
   const isPureRead = results.every((r) => READ_TOOLS.has(r?.tool));
   if (isPureRead) {
     let foundNewTarget = false;
@@ -127,7 +181,10 @@ export function evaluateBatchLoopGuard(task, batchResults = []) {
       if (isEffectiveFailure(r)) continue;
       const out = String(r.output || '');
       if (/未找到匹配|无匹配文件|目录不存在/.test(out)) continue;
-      const key = `${r.tool}:${String(r.args?.Path || r.args?.path || r.args?.Pattern || r.title || '').toLowerCase()}:${r.args?.StartLine || ''}-${r.args?.EndLine || ''}`;
+      const key =
+        r.tool === 'get_context'
+          ? `get_context:${String(r.args?.kind || 'all').toLowerCase()}:${String(r.args?.query || '').toLowerCase()}:${String(r.args?.includeContent ?? '')}`
+          : `${r.tool}:${String(r.args?.Path || r.args?.path || r.args?.Pattern || r.title || '').toLowerCase()}:${r.args?.StartLine || ''}-${r.args?.EndLine || ''}`;
       if (!lg.seenReadTargets.has(key)) {
         lg.seenReadTargets.add(key);
         foundNewTarget = true;

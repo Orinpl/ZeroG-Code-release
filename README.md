@@ -12,24 +12,28 @@
 
 ---
 
-## 最新版本（`v0.7.29`）
+## 最新版本（`v0.7.33`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.29.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.29` |
-| `dist/zerog-code-chrome-extension-2.8.0.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.8.0` |
+| `dist/zerog-code-0.7.33.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.33` |
+| `dist/zerog-code-chrome-extension-2.8.4.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.8.4` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
-| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 网关（`server.mjs`、`mcpGateway.mjs`、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.3.0` |
-| `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 编排与 Web MCP 隧道/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.0` |
-| `skills/zerog-code-deploy/` | 全栈基础部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.29` |
-| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与校验 Skill（VPS Relay v1.3.0 + HTTPS + 反向隧道 + Gemini Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.29` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.29` |
+| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 网关（`server.mjs`、`mcpGateway.mjs` 动态 Harness 指令、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.3.0` |
+| `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 纯原生 MCP 编排/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.4` |
+| `skills/zerog-code-deploy/` | 全栈基础部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.33` |
+| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与校验 Skill（VPS Relay v1.3.0 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.33` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.33` |
 
 ---
 
 ## 核心特性
 
-- **Native Web MCP 网关 & Chrome 拓展 v2.8.0 独立后台窗（`v0.7.29`）**：自建 `remote-relay v1.3.0` 内置零依赖 Streamable HTTP (`2025-11-25`) + OAuth 2.0/2.1 PKCE 网关（`mcpGateway.mjs`），配合本地 Web Bridge 出站 SSE+POST 反向隧道，让 `gemini.google.com` 与手机 Gemini App 单轮原生调用本机 20 个工作区工具（全量显式 `ToolAnnotations`、自动写前快照 `.safety/snapshots/`、软删除回收站与审计日志）；支持 `/webmcp` 面板一键管理与 `auto` 降级 ReAct，Chrome 拓展 `v2.8.0` 默认使用独立未聚焦后台窗（不抢焦点）并新增 `skills/zerog-code-webmcp-deploy/` 一键部署与验证 Skill。
+- **纯原生 Web MCP、Gemini 网页「任务」模式默认自动切换与代码链接直跳（`v0.7.30`–`v0.7.33` / Chrome 拓展 `v2.8.4`）**：
+  - **MCP 工具集成完整 Harness 能力**：`get_context(kind="bootstrap")` 一次调用下发常驻规则正文、3 路智能路由命中的 `SKILL.md`、精简技能目录、记忆与模式约束；Remote Relay 动态透传 `MCP_INSTRUCTIONS`；在原生 MCP 执行链路中集成重复调用防死循环拦截、失败熔断与运行中 `⚡ Steer` 实时注入，并强化多标签页 `Mcp-Session-Id` 会话隔离与回复完整性（修复偶发回复截断）。
+  - **精简为纯原生 MCP & 任务模式专属适配**：彻底移除旧版网页对话框注入（`json:local-tool` ReAct）与 `/webmcp` 传输切换，未连接 Web MCP 隧道时直接清晰拦截；Chrome 拓展 `v2.8.4` 精简悬浮窗并严格按「**先切到「任务」页签 → 等任务模式模型按钮稳定 → 再捕获/切换模型**」执行（过滤顶栏误抓项），同步移除网页任务模式下无意义的 Effort 档位与人工 60k 上下文/压缩限制。
+  - **MCP 代码位置输出格式与网页链接直跳**：`MCP_INSTRUCTIONS` 与会话锚点明确要求以反引号 `` `相对路径:行号` `` 引用代码，同时在 Chrome 拓展与 VS Code 渲染/点击层自动还原 Gemini 网页端改写的 `google.com/search?q=<文件路径>%23L<行号>` 链接并支持子目录工作区多级路径定位，点击直接跳转 VS Code 对应文件与行号。
+- **Native Web MCP 网关 & Chrome 拓展独立后台窗（`v0.7.29`）**：自建 `remote-relay v1.3.0` 内置零依赖 Streamable HTTP (`2025-11-25`) + OAuth 2.0/2.1 PKCE 网关（`mcpGateway.mjs`），配合本地 Web Bridge 出站 SSE+POST 反向隧道，让 `gemini.google.com` 任务模式与手机 Gemini App 单轮原生调用本机 20 个工作区工具（全量显式 `ToolAnnotations`、自动写前快照 `.safety/snapshots/`、软删除回收站与审计日志）；支持 `/webmcp` 面板一键管理，Chrome 拓展默认使用独立未聚焦后台窗（不抢焦点）并内置 `skills/zerog-code-webmcp-deploy/` 一键部署与验证 Skill。
 - **精确主机端行级 Diff & ZeroG Remote 手机端全功能对齐（`v0.7.28`）**：手机端全面对齐桌面版能力 —— 支持 ACP Elicitation 交互表单、实时偏好同步、运行中 `⚡ Steer` / `⏳ Queue` 智能切换、回复后后台任务挂起感知、`@` 工作区文件附件、每轮无损 `/rewind` & `/fork`、GFM 表格与可点击 `[File:Line]` 代码片段查看器、底部实时 TPS 与 Steam 风格 `/tokenpanel`、`/usage` & 本地存储清理、`/ip` 网络诊断与一键换连接、`/mcp` 管理、FTS5 历史搜索与 27 条斜杠命令；中继端升级 HMAC-SHA256 账号指纹、服务端踢出吊销（`rotate-token` / `kick`）、配对会话隔离、限流与 `ETag` 缓存策略。
 - **`agy` v1.5.22–v1.5.25 ACP 适配 & 内置 Host Bridge MCP（`v0.7.27`）**：完整支持多段 `edit_file` Diff 预览（含权限卡片 `Open Diff`）、原生 ACP `session/fork`、`autoReview` 元数据徽标、`agy usage` 轻量配额查询，以及内置 `zerog-vscode` Host Bridge MCP（可见终端、浏览器、编辑器与通知联动）。
 - **Steam 风格 Token 速率与消耗趋势面板（`/tokenpanel`）+ 底部实时 TPS（`v0.7.22`–`v0.7.26`）**：底部工具栏新增实时解码速率指示器（`#tpsBadge`，支持思考/工具阶段琥珀色呼吸态、`1.5s` 短滑动窗 + EWMA 平滑动态波动及每步 `transcript.jsonl` 实时校准），严格按窗口独立隔离测速并排除思考摘要与 TTFT 稀释；点击直达 `/tokenpanel` 查看 `最近 1h` / `实时 60s`（支持`当前窗口 | 全部窗口`切换）速率曲线与 `1h / 5h / 今日 / 7天 / 30天 / 全部` Token 流量趋势。

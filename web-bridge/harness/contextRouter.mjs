@@ -67,16 +67,20 @@ export function extractPromptKeywords(rawPrompt) {
 
 export function scoreContextEntry(entry, weightedTokens) {
   if (!entry || !weightedTokens.length) return 0;
+  const nameLower = String(entry.name || '').toLowerCase();
   const pathLower = String(entry.path || '').toLowerCase();
   const titleLower = String(entry.title || '').toLowerCase();
-  const descLower = String(entry.description || '').toLowerCase();
+  const descLower = String(entry.description || entry.summary || '').toLowerCase();
   const fileBase = pathLower.split('/').pop() || '';
 
   let score = 0;
   let hits = 0;
   for (const { token, weight } of weightedTokens) {
     let matched = false;
-    if (fileBase.includes(token)) {
+    if (nameLower && nameLower.includes(token)) {
+      score += weight * 3.2;
+      matched = true;
+    } else if (fileBase.includes(token)) {
       score += weight * 3.0;
       matched = true;
     } else if (pathLower.includes(token)) {
@@ -104,8 +108,9 @@ function dedupeByBasename(scoredList) {
   const out = [];
   const seenBase = new Set();
   for (const item of scoredList) {
-    const base = String(item.entry.path || '').split('/').pop()?.toLowerCase() || '';
-    const stem = base.replace(/\.(?:mdc|md)$/i, '');
+    const entry = item.entry || item;
+    const keySource = String(entry.name || entry.path || '').split('/').pop()?.toLowerCase() || '';
+    const stem = keySource.replace(/\.(?:mdc|md)$/i, '');
     if (stem && seenBase.has(stem)) continue;
     if (stem) seenBase.add(stem);
     out.push(item);
@@ -114,19 +119,32 @@ function dedupeByBasename(scoredList) {
 }
 
 /**
- * 根据用户首轮提问，筛选 Top 2~3 条最相关的规则/记忆线索，拼成极简提示块。
+ * 去重提取所有 alwaysApply 常驻规则（同名 .mdc / .md 保留靠前的项目/主规则）。
  */
-export function buildContextHintsBlock({
+export function selectAlwaysApplyRules(rulesItems = [], { maxItems = 12 } = {}) {
+  const list = Array.isArray(rulesItems) ? rulesItems.filter((r) => r && r.alwaysApply) : [];
+  return dedupeByBasename(list).slice(0, maxItems);
+}
+
+/**
+ * 统一三路上下文路由：按当前提问匹配 Top Rules + Skills + Memory，并返回去重后的常驻规则清单。
+ */
+export function matchContextEntries({
   rawPrompt,
   rulesItems = [],
+  skillsItems = [],
   memoryItems = [],
   maxRules = 2,
+  maxSkills = 2,
   maxMemory = 2,
-  maxTotal = 3,
+  maxTotal = 5,
   minScore = 4.2,
 } = {}) {
+  const alwaysApplyRules = selectAlwaysApplyRules(rulesItems);
   const tokens = extractPromptKeywords(rawPrompt);
-  if (!tokens.length) return '';
+  if (!tokens.length) {
+    return { topRules: [], topSkills: [], topMemory: [], merged: [], alwaysApplyRules };
+  }
 
   const scoreAndFilter = (items, kindLabel) =>
     dedupeByBasename(
@@ -137,19 +155,50 @@ export function buildContextHintsBlock({
     );
 
   const topRules = scoreAndFilter(rulesItems, '规则').slice(0, maxRules);
+  const topSkills = scoreAndFilter(skillsItems, '技能').slice(0, maxSkills);
   const topMemory = scoreAndFilter(memoryItems, '记忆').slice(0, maxMemory);
 
-  const merged = [...topRules, ...topMemory]
+  const merged = [...topSkills, ...topRules, ...topMemory]
     .sort((a, b) => b.score - a.score)
     .slice(0, maxTotal);
 
+  return { topRules, topSkills, topMemory, merged, alwaysApplyRules };
+}
+
+/**
+ * 根据用户首轮提问，筛选 Top 2~5 条最相关的技能/规则/记忆线索，拼成极简提示块。
+ */
+export function buildContextHintsBlock({
+  rawPrompt,
+  rulesItems = [],
+  skillsItems = [],
+  memoryItems = [],
+  maxRules = 2,
+  maxSkills = 2,
+  maxMemory = 2,
+  maxTotal = 4,
+  minScore = 4.2,
+} = {}) {
+  const { merged } = matchContextEntries({
+    rawPrompt,
+    rulesItems,
+    skillsItems,
+    memoryItems,
+    maxRules,
+    maxSkills,
+    maxMemory,
+    maxTotal,
+    minScore,
+  });
+
   if (!merged.length) return '';
 
-  const lines = ['可能相关的本地文档（命中时可直接 `read_file`，不必先拉全量 `get_context`）：'];
+  const lines = ['可能相关的本地技能/规则/记忆（命中时可直接 `read_file` 或 `get_context` 加载正文，不必先拉全量索引）：'];
   for (const { kindLabel, entry } of merged) {
-    const summary = String(entry.description || entry.title || '').replace(/\s+/g, ' ').trim();
+    const labelName = entry.name ? `${entry.name} · ` : '';
+    const summary = String(entry.description || entry.summary || entry.title || '').replace(/\s+/g, ' ').trim();
     const shortSummary = summary.length > 72 ? summary.slice(0, 72) + '…' : summary;
-    lines.push(`- [${kindLabel}] \`${entry.path}\`${shortSummary ? ` — ${shortSummary}` : ''}`);
+    lines.push(`- [${kindLabel}] ${labelName}\`${entry.path}\`${shortSummary ? ` — ${shortSummary}` : ''}`);
   }
   return lines.join('\n');
 }

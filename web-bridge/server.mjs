@@ -1,10 +1,9 @@
-// Gemini 网页 (gemini.google.com) <-> 本地 Antigravity (agy acp) & ZeroG Code 插件 双向桥接与零 Token ReAct 服务
+// Gemini 网页 (gemini.google.com) <-> ZeroG Code 插件 双向桥接与原生 MCP 服务
 // 监听: http://127.0.0.1:18765
 // 功能：
-//   1. LocalToolExecutor：本地零 Token 原子工具执行器 (read_file / edit_file / write_file / search_code / list_dir / run_command)
-//   2. WebBrain ReAct Orchestrator：解析网页端 ```json:local-tool 数组或 # @local-agent，本地执行后自动回填网页继续下一轮
-//   3. Web 模型与 Effort 同步控制：支持从 VS Code 插件实时查看并切换网页端 Gemini 的模型与思考档位 (如 Argon 高/中/低)
-//   4. 兼容正向本地 AGY ACP 调用
+//   1. LocalToolExecutor：本地原生 MCP 原子工具执行器 (read_file / edit_file / write_file / search_code / list_dir / run_command 等)
+//   2. WebBrain Native MCP 编排：通过自建中继将本机工作区以 Streamable HTTP MCP 暴露给 Gemini 网页端，配合任务模式直连执行
+//   3. Web 模型、思考档位与任务模式同步控制：支持从 VS Code 插件实时查看并切换网页端 Gemini 模型，默认开启任务模式
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -24,6 +23,8 @@ import {
 } from './harness/modes.mjs';
 import {
   buildContextHintsBlock,
+  matchContextEntries,
+  selectAlwaysApplyRules,
   rankContextEntriesByQuery,
 } from './harness/contextRouter.mjs';
 
@@ -33,6 +34,7 @@ import {
   enqueueSteer,
   drainSteerBlock,
   evaluateBatchLoopGuard,
+  checkDuplicateMcpContextCall,
 } from './harness/loopGuard.mjs';
 import {
   loadTaskState,
@@ -134,8 +136,7 @@ const PORT = Number(process.env.WEB_BRIDGE_PORT || bridgeConfig.port || 18765);
 const DEFAULT_CWD = process.env.WEB_BRIDGE_CWD || bridgeConfig.cwd || process.cwd();
 
 // 本机接口访问控制：放行本机原生客户端（无 Origin）与浏览器扩展，其余来源默认拒绝。
-// 否则任意网页都能 POST /ask 让本机执行 run_command；gemini.google.com 是扩展注入页
-// 直连 Bridge 的既有通道（content.js 的兜底 fetch），只放行这一个站点。
+// gemini.google.com 是扩展注入页直连 Bridge 的既有通道（content.js 的兜底 fetch），只放行这一个站点。
 const PAGE_ORIGINS = new Set(
   [
     'https://gemini.google.com',
@@ -155,7 +156,7 @@ function log(...args) {
 let state = {
   sessionId: null,
   cwd: DEFAULT_CWD,
-  backend: 'local-tool', // 'local-tool' (0额度纯工具) | 'agy' (本地AGY大模型)
+  backend: 'mcp',
   webModel: '',
   webEffort: 'high',
   webAvailableModels: [],
@@ -239,23 +240,6 @@ function sanitizeToolOutputForWeb(raw) {
     '$1<REDACTED>$3'
   );
   return s;
-}
-
-const REFUSAL_SENSITIVE_LINE_RE =
-  /chrome\.proxy|simulateClick|ClipboardEvent|execCommand|SystemPrompt|CANNED_REFUSAL|罐头拒答|降敏|脱敏|绕过|风控|劫持|内容过滤|API_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD|COOKIE/i;
-
-function buildSanitizedRetrySummary(rawToolOutput, maxLen = 4500, headersOnly = false) {
-  let lines = normalizeHomePathsInText(stripAnsiCodes(rawToolOutput)).split(/\r?\n/);
-  if (headersOnly) {
-    lines = lines.filter((line) =>
-      /^(?:===\s*\[\d+\]|\[\d+\]\s+[a-z_]+|文件:|目录\s*\(|搜索\s*"|按文件名搜索|命令执行结果|已成功|MCP\s*\[|\[Subagent:|###\s*(?:本地|工作区|规则|记忆|技能|工具))/.test(
-        line.trim()
-      )
-    );
-  } else {
-    lines = lines.filter((line) => !REFUSAL_SENSITIVE_LINE_RE.test(line));
-  }
-  return lines.join('\n').trim().slice(0, maxLen);
 }
 
 function isRuleDocPath(filePath, workCwd = '', globalRulesDir = DEFAULT_RULES_DIR) {
@@ -794,14 +778,19 @@ class LocalToolExecutor {
           .slice(startLine - 1, endLine)
           .map((line, idx) => `${startLine + idx}: ${line}`)
           .join('\n');
+        const relRead = path.relative(workCwd, targetPath);
+        const displayReadPath =
+          relRead && !relRead.startsWith('..') && !path.isAbsolute(relRead)
+            ? relRead.replace(/\\/g, '/')
+            : toDisplayPath(targetPath);
         return {
           ok: true,
           tool: toolName,
           title: `${path.basename(targetPath)}:${startLine}-${endLine}`,
           args: { Path: targetPath, StartLine: startLine, EndLine: endLine },
-          output: `文件: ${targetPath} (行 ${startLine}-${endLine} / 共 ${lines.length} 行)\n${numbered}`,
+          output: `文件: ${displayReadPath} (行 ${startLine}-${endLine} / 共 ${lines.length} 行)\n${numbered}`,
           readMeta: {
-            targetPath,
+            targetPath: displayReadPath,
             startLine,
             endLine,
             totalLines: lines.length,
@@ -894,9 +883,10 @@ class LocalToolExecutor {
         const snapPath = snapshotBeforeWrite(DIR, targetPath);
         fs.writeFileSync(targetPath, after, 'utf8');
         appendSafetyAudit(DIR, { tool: toolName, path: targetPath, snapshot: snapPath || undefined });
-        if (execContext.parentTask?.sessionId && !execContext.isSubagent) {
+        const touchedSid = execContext.parentTask?.sessionId || execContext.sessionId;
+        if (touchedSid && !execContext.isSubagent) {
           try {
-            recordTouchedFile(execContext.parentTask.sessionId, toDisplayPath(targetPath), execContext.uiMode);
+            recordTouchedFile(touchedSid, toDisplayPath(targetPath), execContext.uiMode);
           } catch (_) {}
         }
         return {
@@ -917,9 +907,10 @@ class LocalToolExecutor {
         const content = String(args.content ?? args.Content ?? '');
         fs.writeFileSync(targetPath, content, 'utf8');
         appendSafetyAudit(DIR, { tool: toolName, path: targetPath, bytes: content.length, snapshot: snapPath || undefined });
-        if (execContext.parentTask?.sessionId && !execContext.isSubagent) {
+        const touchedSid = execContext.parentTask?.sessionId || execContext.sessionId;
+        if (touchedSid && !execContext.isSubagent) {
           try {
-            recordTouchedFile(execContext.parentTask.sessionId, toDisplayPath(targetPath), execContext.uiMode);
+            recordTouchedFile(touchedSid, toDisplayPath(targetPath), execContext.uiMode);
           } catch (_) {}
         }
         return {
@@ -937,9 +928,10 @@ class LocalToolExecutor {
         }
         const trashDest = movePathToTrash(DIR, targetPath);
         appendSafetyAudit(DIR, { tool: toolName, path: targetPath, trash: trashDest, reason: String(args.reason || '') });
-        if (execContext.parentTask?.sessionId && !execContext.isSubagent) {
+        const touchedSid = execContext.parentTask?.sessionId || execContext.sessionId;
+        if (touchedSid && !execContext.isSubagent) {
           try {
-            recordTouchedFile(execContext.parentTask.sessionId, toDisplayPath(targetPath), execContext.uiMode);
+            recordTouchedFile(touchedSid, toDisplayPath(targetPath), execContext.uiMode);
           } catch (_) {}
         }
         return {
@@ -980,20 +972,74 @@ class LocalToolExecutor {
       }
 
       if (toolName === 'ws_info') {
+        const uiMode = normalizeUiMode(execContext.uiMode || execContext.parentTask?.uiMode);
+        const modePolicy = getModePolicy(uiMode);
+        const opts = execContext.protocolOpts || execContext.parentTask?.protocolOpts || {};
+        const sid = execContext.parentTask?.sessionId || execContext.sessionId || '';
+        const binding = execContext.sessionBinding || null;
+        const rulesList = listRuleEntries(workCwd, opts).items;
+        const alwaysApplyRules = selectAlwaysApplyRules(rulesList, { maxItems: 12 }).map((r) => ({
+          path: r.path,
+          title: r.title,
+        }));
+        const skillsList = listSkillEntries(workCwd, opts).items;
+        const memoryList = listMemoryEntries(workCwd, opts).entries;
+        const taskSt = sid ? loadTaskState(sid, uiMode) : null;
+        const budgetSnap = taskSt ? getContextBudgetSnapshot(taskSt) : null;
         const activeSessions = getActiveMainWebTasks().map((t) => ({
           sid: t.shortSid || shortSidOf(t.sessionId),
+          sessionId: t.sessionId,
           cwd: toDisplayPath(t.cwd || workCwd),
           uiMode: t.uiMode || 'accept-edits',
           status: t.status,
+          ...(t.webChatUrl ? { webChatUrl: t.webChatUrl } : {}),
         }));
+        const sessionMeta = sid ? sessionRegistry.get(sid) : null;
+        const resolvedWebChatUrl =
+          binding?.webChatUrl || execContext.parentTask?.webChatUrl || sessionMeta?.webChatUrl || '';
+        const resolvedShortSid =
+          binding?.shortSid || execContext.parentTask?.shortSid || (sid && !sid.startsWith('mcp_') ? shortSidOf(sid) : '');
+        const isBound = Boolean(binding ? binding.bound : execContext.parentTask);
         const info = {
           cwd: workCwd,
           displayCwd: toDisplayPath(workCwd),
           platform: `${process.platform} ${os.release()}`,
           shell: IS_WIN ? 'Windows PowerShell 5.1 (use `;` instead of `&&`)' : '/bin/bash',
-          uiMode: normalizeUiMode(execContext.uiMode || execContext.parentTask?.uiMode),
+          uiMode,
+          session: {
+            bound: isBound,
+            sessionId: sid || '',
+            shortSid: resolvedShortSid || '',
+            requestId: binding?.requestId || execContext.parentTask?.requestId || '',
+            ...(resolvedWebChatUrl ? { webChatUrl: resolvedWebChatUrl } : {}),
+            matchedBy: binding?.matchedBy || (execContext.parentTask ? 'web_task' : 'local'),
+            ...(binding?.taskStatus ? { taskStatus: binding.taskStatus } : {}),
+          },
+          modePolicy: {
+            id: modePolicy.id,
+            label: modePolicy.label,
+            readOnly: Boolean(modePolicy.readOnly),
+            protocolRule: modePolicy.protocolRule,
+          },
+          harness: {
+            alwaysApplyRules,
+            totalRules: rulesList.length,
+            totalSkills: skillsList.length,
+            totalMemory: memoryList.length,
+            enabledMcpServers: getEnabledMcpNames(),
+            ...(taskSt?.goal ? { taskGoal: taskSt.goal } : {}),
+            planStepsCount: taskSt?.plan?.length || 0,
+            touchedFilesCount: taskSt?.touchedFiles?.length || 0,
+            ...(budgetSnap ? { contextBudgetPct: budgetSnap.pct } : {}),
+          },
           activeSessions,
           webMcpOnline: mcpRelay.isOnline(),
+          ...(!isBound && activeSessions.length > 0
+            ? {
+                sessionWarning: `当前 MCP 调用尚未绑定到 IDE 活跃会话，请在所有工具参数中传入消息头 [ZeroG Workspace: sid=...] 中的 sid（活跃: ${activeSessions.map((s) => s.sid).join(', ')}）。`,
+              }
+            : {}),
+          tip: 'Call get_context(kind="bootstrap", prompt="<current task>", includeContent=true) once to load active engineering rules, matched skills, memory, and task state.',
         };
         return {
           ok: true,
@@ -1192,13 +1238,40 @@ class LocalToolExecutor {
       if (toolName === 'get_context') {
         const kind = String(args.kind || args.type || args.scope || 'all').trim().toLowerCase() || 'all';
         const query = String(args.query || args.filter || args.topic || '').trim();
+        const boundSessionId = execContext.parentTask?.sessionId || execContext.sessionId || '';
+        let prompt = String(args.prompt || args.task || '').trim();
+        if (!prompt && (kind === 'bootstrap' || kind === 'harness' || kind === 'init')) {
+          const fromTask = execContext.parentTask?.rawUserPrompt
+            ? stripInjectedUserPrefixes(execContext.parentTask.rawUserPrompt).cleanText
+            : '';
+          const fromGoal = !fromTask && boundSessionId ? (loadTaskState(boundSessionId, execContext.uiMode)?.goal || '') : '';
+          prompt = String(fromTask || fromGoal || '').trim().slice(0, 600);
+        }
+        const includeContent =
+          typeof args.includeContent === 'boolean'
+            ? args.includeContent
+            : typeof args.include_content === 'boolean'
+              ? args.include_content
+              : undefined;
         const opts = execContext.protocolOpts || execContext.parentTask?.protocolOpts || {};
-        const output = buildContextQueryOutput(workCwd, opts, kind, query);
+        const output = buildContextQueryOutput(workCwd, opts, kind, query, {
+          prompt,
+          includeContent,
+          uiMode: execContext.uiMode || execContext.parentTask?.uiMode,
+          sessionId: boundSessionId,
+          sessionBinding: execContext.sessionBinding || null,
+        });
+        const labelExtra = query || prompt;
         return {
           ok: true,
           tool: toolName,
-          title: query ? `${kind} (${query.slice(0, 32)})` : kind,
-          args: { kind, ...(query ? { query } : {}) },
+          title: labelExtra ? `${kind} (${labelExtra.slice(0, 32)})` : kind,
+          args: {
+            kind,
+            ...(query ? { query } : {}),
+            ...(prompt ? { prompt: prompt.slice(0, 120) } : {}),
+            ...(includeContent !== undefined ? { includeContent } : {}),
+          },
           output,
         };
       }
@@ -1421,7 +1494,7 @@ class LocalToolExecutor {
   }
 }
 
-// ─── 改造 2：解析网页返回的 json:local-tool 或 # @local-agent 工具调用块 ───
+// ─── 工作区 Skill / Rules / Memory 索引发现 ───
 function getSkillSearchDirs(workCwd, explicitDirs) {
   let rawList = null;
   if (Array.isArray(explicitDirs)) {
@@ -1431,7 +1504,13 @@ function getSkillSearchDirs(workCwd, explicitDirs) {
   } else if (Array.isArray(bridgeConfig.skillDirs)) {
     rawList = bridgeConfig.skillDirs;
   } else {
-    rawList = [GEMINI_SKILLS_DIR, path.join(os.homedir(), '.agents', 'skills')];
+    rawList = [
+      GEMINI_SKILLS_DIR,
+      path.join(os.homedir(), '.agents', 'skills'),
+      path.join(os.homedir(), '.claude', 'skills'),
+      '.agent/skills',
+      '.claude/skills',
+    ];
   }
 
   const out = [];
@@ -1505,7 +1584,13 @@ function toContextPath(absPath, workCwd) {
 }
 
 function extractMarkdownFrontmatterMeta(filePath, fallbackTitle = '') {
-  const meta = { description: '', alwaysApply: false, title: fallbackTitle };
+  const meta = {
+    description: '',
+    alwaysApply: false,
+    hasAlwaysApplyField: false,
+    hasGlobs: false,
+    title: fallbackTitle,
+  };
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
     const head = raw.slice(0, 2400);
@@ -1517,7 +1602,14 @@ function extractMarkdownFrontmatterMeta(filePath, fallbackTitle = '') {
         meta.description = descM[1].trim().replace(/^['"]|['"]$/g, '').slice(0, 140);
       }
       const aaM = yaml.match(/^[ \t]*alwaysApply[ \t]*:[ \t]*(true|false)/im);
-      if (aaM) meta.alwaysApply = aaM[1].toLowerCase() === 'true';
+      if (aaM) {
+        meta.hasAlwaysApplyField = true;
+        meta.alwaysApply = aaM[1].toLowerCase() === 'true';
+      }
+      const globM = yaml.match(/^[ \t]*(?:globs|paths)[ \t]*:[ \t]*([^\r\n]+)$/im);
+      if (globM && globM[1].trim() && globM[1].trim() !== '""' && globM[1].trim() !== "''") {
+        meta.hasGlobs = true;
+      }
     }
     const body = fm ? head.slice(fm[0].length) : head;
     const h1 = body.match(/^[ \t]*#[ \t]+([^\r\n]+)$/m);
@@ -1647,6 +1739,7 @@ function listRuleEntries(workCwd, opts = {}) {
         items.push({
           scope: 'workspace',
           path: toContextPath(p, workCwd),
+          absPath: p,
           title: meta.title || rootDoc,
           description: meta.description,
           alwaysApply: true,
@@ -1657,18 +1750,24 @@ function listRuleEntries(workCwd, opts = {}) {
 
   for (const { label, dir } of searchDirs) {
     const files = listMarkdownFilesShallow(dir, 2);
+    // global rulesDir / .gemini/rules / .claude/rules 下的纯 .md 规则默认均为常驻生效，除非显式声明 alwaysApply: false 或按 globs 限定
+    const defaultAlwaysApply = label !== 'workspace/.cursor/rules';
     for (const f of files) {
       const key = IS_WIN ? f.toLowerCase() : f;
       if (seenFile.has(key)) continue;
       seenFile.add(key);
       const meta = extractMarkdownFrontmatterMeta(f, path.basename(f));
       const tip = !meta.description ? extractRuleQuickTip(f) : '';
+      const effectiveAlwaysApply = meta.hasAlwaysApplyField
+        ? meta.alwaysApply
+        : defaultAlwaysApply && !meta.hasGlobs;
       items.push({
         scope: label,
         path: toContextPath(f, workCwd),
+        absPath: f,
         title: neutralizeRuleDocForWeb(meta.title || path.basename(f)),
         description: neutralizeRuleDocForWeb(meta.description || tip),
-        alwaysApply: meta.alwaysApply,
+        alwaysApply: effectiveAlwaysApply,
       });
     }
   }
@@ -1721,6 +1820,7 @@ function listMemoryEntries(workCwd, opts = {}) {
       const meta = extractMarkdownFrontmatterMeta(f, path.basename(f));
       entries.push({
         path: rel,
+        absPath: f,
         title: meta.title || path.basename(f),
         description: meta.description || meta.title || '',
         isPrimary,
@@ -1776,7 +1876,27 @@ function collectMemorySummary(workCwd, opts = {}, query = '') {
   return lines.join('\n');
 }
 
-function collectSkillsSummary(workCwd, opts = {}, query = '') {
+function readNormalizedHarnessDoc(absPath, maxChars = 2400, { neutralizeRule = false, stripFrontmatter = false } = {}) {
+  if (!absPath || !fs.existsSync(absPath)) return '';
+  try {
+    let raw = fs.readFileSync(absPath, 'utf8');
+    if (stripFrontmatter) {
+      raw = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+    }
+    if (neutralizeRule) {
+      raw = neutralizeRuleDocForWeb(raw);
+    }
+    raw = normalizeHomePathsInText(raw).trim();
+    if (raw.length > maxChars) {
+      return raw.slice(0, maxChars).trimEnd() + `\n...(已截断，完整全文可用 read_file 读取 \`${toDisplayPath(absPath)}\`)`;
+    }
+    return raw;
+  } catch {
+    return '';
+  }
+}
+
+function listSkillEntries(workCwd, opts = {}) {
   const dirs = getSkillSearchDirs(workCwd, opts.skillDirs);
   const items = [];
   const seen = new Set();
@@ -1785,20 +1905,34 @@ function collectSkillsSummary(workCwd, opts = {}, query = '') {
       if (!fs.existsSync(dir)) continue;
       for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
         if ((!d.isDirectory() && !d.isSymbolicLink()) || seen.has(d.name)) continue;
-        const skillFile = path.join(dir, d.name, 'SKILL.md');
+        const skillDir = path.join(dir, d.name);
+        const skillFile = path.join(skillDir, 'SKILL.md');
         if (!fs.existsSync(skillFile)) continue;
         seen.add(d.name);
         const meta = extractMarkdownFrontmatterMeta(skillFile, d.name);
+        const desc = meta.description || meta.title || '';
         items.push({
           name: d.name,
+          dirPath: toDisplayPath(skillDir),
+          absDirPath: skillDir,
           path: toDisplayPath(skillFile),
-          summary: meta.description || meta.title || '',
+          absPath: skillFile,
+          title: meta.title || d.name,
+          description: desc,
+          summary: desc,
         });
       }
     } catch {}
   }
+  return { dirs, items };
+}
 
-  const filtered = items.filter((it) => matchesQuery(`${it.name} ${it.summary}`, query));
+function collectSkillsSummary(workCwd, opts = {}, query = '', { compact = false, includeContent = false } = {}) {
+  const { dirs, items } = listSkillEntries(workCwd, opts);
+  const filtered = rankContextEntriesByQuery(
+    items.filter((it) => matchesQuery(`${it.name} ${it.summary}`, query)),
+    query
+  );
   if (!filtered.length) {
     return [
       '### 技能索引 (skills)',
@@ -1809,13 +1943,41 @@ function collectSkillsSummary(workCwd, opts = {}, query = '') {
   }
 
   const lines = [
-    `### 技能索引 (skills · 共 ${filtered.length}${query ? ` / ${items.length}` : ''} 个，命中场景时用 read_file 读取对应 SKILL.md)`,
+    `### 技能索引 (skills · 共 ${filtered.length}${query ? ` / ${items.length}` : ''} 个，命中场景时用 read_file 或 get_context(kind="skills", query="<name>", includeContent=true) 读取 SKILL.md)`,
   ];
+  const maxDescLen = compact ? 52 : 120;
   for (const it of filtered.slice(0, 60)) {
-    lines.push(`- \`${it.name}\` (\`${it.path}\`)${it.summary ? ` — ${it.summary}` : ''}`);
+    const cleanSum = String(it.summary || '').replace(/\s+/g, ' ').trim();
+    const shortSum = cleanSum.length > maxDescLen ? cleanSum.slice(0, maxDescLen) + '…' : cleanSum;
+    lines.push(
+      compact
+        ? `- \`${it.name}\`${shortSum ? ` — ${shortSum}` : ''}`
+        : `- \`${it.name}\` (\`${it.path}\`)${shortSum ? ` — ${shortSum}` : ''}`
+    );
   }
   if (filtered.length > 60) {
     lines.push(`...(其余 ${filtered.length - 60} 个技能已省略，可传 query 关键词筛选)`);
+  }
+
+  if (includeContent && (query || filtered.length <= 3)) {
+    let remaining = 13500;
+    for (const it of filtered.slice(0, 3)) {
+      if (remaining < 600) break;
+      const body = readNormalizedHarnessDoc(it.absPath, Math.min(5500, remaining), { stripFrontmatter: true });
+      if (!body) continue;
+      let scriptsNote = '';
+      try {
+        const scriptsDir = path.join(it.absDirPath, 'scripts');
+        if (fs.existsSync(scriptsDir)) {
+          const sFiles = fs.readdirSync(scriptsDir).slice(0, 15);
+          if (sFiles.length) scriptsNote = `\n> 脚本目录: \`${toDisplayPath(scriptsDir)}\` (${sFiles.join(', ')})`;
+        }
+      } catch {}
+      lines.push(`\n#### 技能正文: \`${it.name}\` (\`${it.path}\`)${scriptsNote}\n${body}`);
+      remaining -= body.length;
+    }
+  } else if (includeContent && !query && filtered.length > 3) {
+    lines.push('\n> 提示：已安装技能较多，请传 `query="<skill-name>"` + `includeContent=true` 精准加载单个技能正文。');
   }
   return lines.join('\n');
 }
@@ -1848,22 +2010,226 @@ function collectIndexSummary(workCwd, query = '') {
   return lines.join('\n');
 }
 
-function buildContextQueryOutput(workCwd, opts = {}, kind = 'all', query = '') {
+function formatSessionBindingLine(sessionId, sessionBinding = null) {
+  const sid = sessionBinding?.sessionId || sessionId || '';
+  const shortSid = sessionBinding?.shortSid || (sid && !sid.startsWith('mcp_') ? shortSidOf(sid) : '');
+  const matchedBy = sessionBinding?.matchedBy || (sid ? 'local' : 'unbound');
+  const webChatUrl = sessionBinding?.webChatUrl || (sid ? sessionRegistry.get(sid)?.webChatUrl || '' : '');
+  const boundTag = sessionBinding ? (sessionBinding.bound ? '已绑定 IDE 会话' : '独立 MCP 会话') : sid ? '已绑定' : '未绑定';
+  const parts = [`状态=${boundTag}`];
+  if (shortSid) parts.push(`sid=${shortSid}`);
+  if (sid) parts.push(`sessionId=${sid}`);
+  parts.push(`match=${matchedBy}`);
+  if (webChatUrl) parts.push(`webChatUrl=${webChatUrl}`);
+  return `- 会话绑定: ${parts.join(' | ')}`;
+}
+
+function collectTaskStateSummary(sessionId, uiMode, sessionBinding = null) {
+  const mode = normalizeUiMode(uiMode);
+  const st = sessionId ? loadTaskState(sessionId, mode) : null;
+  const bindingLine = formatSessionBindingLine(sessionId, sessionBinding);
+  if (!st) {
+    return `### 任务状态 (task)\n${bindingLine}\n当前会话尚未建立本地任务状态（可调用 \`update_plan\` 记录目标、步骤与关键发现）。`;
+  }
+  const snap = getContextBudgetSnapshot(st);
+  const handoff = formatTaskStateForHandoff(st);
+  return [
+    '### 任务状态 (task)',
+    bindingLine,
+    `- 当前模式: \`${st.mode || mode}\` | 上下文预算: ${snap.pct}% (turns=${snap.turnCount}, steps=${snap.stepCount}/${snap.stepThreshold}, chars=${snap.approxChars}/${snap.charThreshold}, rollovers=${snap.rolloverCount})`,
+    handoff || '- 尚无已记录的目标、计划或已改文件（复杂任务可用 `update_plan` 维护进度）。',
+  ].join('\n');
+}
+
+function collectRulesWithContent(workCwd, opts = {}, query = '', maxTotalChars = 13500) {
+  const baseIndex = collectRulesSummary(workCwd, opts, query);
+  const { items } = listRuleEntries(workCwd, opts);
+  const targets = query
+    ? rankContextEntriesByQuery(
+        items.filter((it) => matchesQuery(`${it.path} ${it.title} ${it.description}`, query)),
+        query
+      ).slice(0, 6)
+    : selectAlwaysApplyRules(items, { maxItems: 10 });
+
+  if (!targets.length) return baseIndex;
+  const parts = [baseIndex, '\n### 规则正文（已自动脱敏与限长）'];
+  let remaining = maxTotalChars;
+  const perCap = Math.max(1200, Math.floor(maxTotalChars / Math.min(targets.length, 6)));
+  for (const it of targets) {
+    if (remaining < 450) break;
+    const body = readNormalizedHarnessDoc(it.absPath, Math.min(perCap, remaining), { neutralizeRule: true });
+    if (!body) continue;
+    parts.push(`\n#### \`${it.path}\` (${it.title})\n${body}`);
+    remaining -= body.length;
+  }
+  return parts.join('\n');
+}
+
+function collectMemoryWithContent(workCwd, opts = {}, query = '', maxTotalChars = 11000) {
+  const baseIndex = collectMemorySummary(workCwd, opts, query);
+  const { entries } = listMemoryEntries(workCwd, opts);
+  const targets = query
+    ? rankContextEntriesByQuery(
+        entries.filter((e) => matchesQuery(`${e.path} ${e.title} ${e.description}`, query)),
+        query
+      ).slice(0, 5)
+    : entries.filter((e) => e.isIndex).slice(0, 2);
+  if (!targets.length) return baseIndex;
+  const parts = [baseIndex, '\n### 记忆正文'];
+  let remaining = maxTotalChars;
+  for (const e of targets) {
+    if (remaining < 450) break;
+    const body = readNormalizedHarnessDoc(e.absPath, Math.min(3500, remaining));
+    if (!body) continue;
+    parts.push(`\n#### \`${e.path}\`\n${body}`);
+    remaining -= body.length;
+  }
+  return parts.join('\n');
+}
+
+function buildHarnessBootstrapOutput(workCwd, opts = {}, { prompt = '', query = '', includeContent = true, uiMode = 'accept-edits', sessionId = '', sessionBinding = null } = {}) {
+  const mode = normalizeUiMode(uiMode);
+  const policy = getModePolicy(mode);
+  const { items: rulesItems } = listRuleEntries(workCwd, opts);
+  const { items: skillsItems } = listSkillEntries(workCwd, opts);
+  const { primaryWriteDir, entries: memoryItems, indexFiles } = listMemoryEntries(workCwd, opts);
+  const routePrompt = String(prompt || query || '').trim();
+  const matched = matchContextEntries({
+    rawPrompt: routePrompt,
+    rulesItems,
+    skillsItems,
+    memoryItems,
+    maxRules: 3,
+    maxSkills: 3,
+    maxMemory: 3,
+    maxTotal: 6,
+  });
+
+  const sections = [];
+  sections.push([
+    '### 1. 工作区与 Harness 模式策略',
+    `- 工作区: \`${toDisplayPath(workCwd)}\` | 平台: ${process.platform} | Shell: ${IS_WIN ? 'PowerShell 5.1 (用 `;` 代替 `&&`)' : 'bash'}`,
+    formatSessionBindingLine(sessionId, sessionBinding),
+    `- 模式: **${policy.label}** (\`${policy.id}\`) — ${policy.protocolRule}`,
+  ].join('\n'));
+
+  if (sessionId) {
+    const taskSt = loadTaskState(sessionId, mode);
+    const handoff = formatTaskStateForHandoff(taskSt);
+    if (handoff) {
+      sections.push(`### 2. 当前会话任务状态\n${handoff}`);
+    }
+  }
+
+  // 常驻核心规则（含正文精简内联）
+  const alwaysRules = matched.alwaysApplyRules;
+  if (alwaysRules.length) {
+    const rLines = [`### 常驻核心规则 (共 ${alwaysRules.length} 份 · 去重)`];
+    for (const r of alwaysRules) {
+      const desc = r.description && r.description !== r.title ? `${r.title}：${r.description}` : r.title;
+      rLines.push(`- [常驻] \`${r.path}\`${desc ? ` — ${desc.slice(0, 90)}` : ''}`);
+    }
+    if (includeContent !== false) {
+      let ruleBudget = 9500;
+      const perRuleCap = Math.max(950, Math.min(2000, Math.floor(ruleBudget / Math.min(alwaysRules.length, 8))));
+      for (const r of alwaysRules) {
+        if (ruleBudget < 450) break;
+        const body = readNormalizedHarnessDoc(r.absPath, Math.min(perRuleCap, ruleBudget), { neutralizeRule: true });
+        if (!body) continue;
+        rLines.push(`\n#### 规则摘要: \`${r.path}\`\n${body}`);
+        ruleBudget -= body.length;
+      }
+    }
+    sections.push(rLines.join('\n'));
+  }
+
+  // 当前提问匹配的技能 / 规则 / 记忆（含匹配技能正文）
+  if (matched.merged.length) {
+    const mLines = [`### 当前任务精准匹配（规则 / 技能 / 记忆 · 基于 "${routePrompt.slice(0, 60)}"）`];
+    for (const { kindLabel, entry } of matched.merged) {
+      const label = entry.name ? `${entry.name} (` + `\`${entry.path}\`)` : `\`${entry.path}\``;
+      const desc = String(entry.description || entry.summary || entry.title || '').replace(/\s+/g, ' ').trim();
+      mLines.push(`- [${kindLabel}] ${label}${desc ? ` — ${desc.slice(0, 90)}` : ''}`);
+    }
+    if (includeContent === true && matched.topSkills.length) {
+      let skillBudget = 5500;
+      for (const { entry } of matched.topSkills.slice(0, 2)) {
+        if (skillBudget < 500) break;
+        const body = readNormalizedHarnessDoc(entry.absPath, Math.min(3200, skillBudget), { stripFrontmatter: true });
+        if (!body) continue;
+        mLines.push(`\n#### 命中技能正文: \`${entry.name}\` (\`${entry.path}\`)\n${body}`);
+        skillBudget -= body.length;
+      }
+    }
+    sections.push(mLines.join('\n'));
+  }
+
+  // 全量紧凑技能目录
+  sections.push(collectSkillsSummary(workCwd, opts, '', { compact: true, includeContent: false }));
+
+  // 记忆与 MCP 服务摘要
+  const memLines = [
+    `### 记忆与扩展 MCP 摘要`,
+    `- 记忆写入目录: \`${toDisplayPath(primaryWriteDir)}\`（共发现 ${memoryItems.length} 份记忆文件；需查详情可 \`get_context(kind="memory", query="关键词", includeContent=true)\`）`,
+    `- 已启用本地扩展 MCP: ${getEnabledMcpNames().join(', ') || '无'}（用 \`mcp_list\` / \`mcp_call\` 调用）`,
+  ];
+  if (indexFiles.length) {
+    const preview = readNormalizedHarnessDoc(indexFiles[0], 900);
+    if (preview) memLines.push(`\n#### MEMORY.md 概览 (\`${toContextPath(indexFiles[0], workCwd)}\`)\n${preview}`);
+  }
+  if (fs.existsSync(LOCAL_TOOL_INDEX_FILE)) {
+    memLines.push(`- 项目自定义工具索引: \`${toDisplayPath(LOCAL_TOOL_INDEX_FILE)}\`（按需 \`get_context(kind="index")\`）`);
+  }
+  sections.push(memLines.join('\n'));
+
+  sections.push(
+    '> 以上已是本会话完整的 Harness 上下文（工作区、模式、常驻规则、技能目录、记忆与 MCP）；无需重复调用 `get_context`，如需某规则/技能/记忆的完整全文请直接 `read_file` 或传 `query` + `includeContent=true`。'
+  );
+
+  const combined = sections.join('\n\n---\n\n');
+  if (combined.length > 21500) {
+    return combined.slice(0, 21500) + '\n...(已达单次上下文上限，剩余完整文件请直接 read_file 按需读取)';
+  }
+  return combined;
+}
+
+function buildContextQueryOutput(workCwd, opts = {}, kind = 'all', query = '', extra = {}) {
   const k = String(kind || 'all').trim().toLowerCase();
-  if (k === 'rules' || k === 'rule') return collectRulesSummary(workCwd, opts, query);
-  if (k === 'memory' || k === 'memories' || k === 'mem') return collectMemorySummary(workCwd, opts, query);
-  if (k === 'skills' || k === 'skill') return collectSkillsSummary(workCwd, opts, query);
+  const includeContent = extra?.includeContent;
+  if (k === 'bootstrap' || k === 'harness' || k === 'init') {
+    return buildHarnessBootstrapOutput(workCwd, opts, {
+      prompt: extra?.prompt || '',
+      query,
+      includeContent: includeContent !== false,
+      uiMode: extra?.uiMode,
+      sessionId: extra?.sessionId,
+      sessionBinding: extra?.sessionBinding || null,
+    });
+  }
+  if (k === 'task' || k === 'plan' || k === 'state') {
+    return collectTaskStateSummary(extra?.sessionId, extra?.uiMode, extra?.sessionBinding || null);
+  }
+  if (k === 'rules' || k === 'rule') {
+    return includeContent === true ? collectRulesWithContent(workCwd, opts, query) : collectRulesSummary(workCwd, opts, query);
+  }
+  if (k === 'memory' || k === 'memories' || k === 'mem') {
+    return includeContent === true ? collectMemoryWithContent(workCwd, opts, query) : collectMemorySummary(workCwd, opts, query);
+  }
+  if (k === 'skills' || k === 'skill') {
+    return collectSkillsSummary(workCwd, opts, query, { includeContent: includeContent === true });
+  }
   if (k === 'index' || k === 'tools' || k === 'mcp') return collectIndexSummary(workCwd, query);
 
   const sections = [
     collectRulesSummary(workCwd, opts, query),
     collectMemorySummary(workCwd, opts, query),
-    collectSkillsSummary(workCwd, opts, query),
+    collectSkillsSummary(workCwd, opts, query, { compact: !query }),
     collectIndexSummary(workCwd, query),
+    '> 以上已是完整工作区上下文索引（无需重复调用 `get_context(all)`）；如需一次性加载常驻规则正文与匹配技能，请调用 `get_context(kind="bootstrap", prompt="<任务>")` 或直接 `read_file`。',
   ];
   const combined = sections.join('\n\n---\n\n');
-  if (combined.length > 10500) {
-    return combined.slice(0, 10500) + '\n...(总览已截断，请分别传 kind="rules"|"memory"|"skills"|"index" 或 query 按需查询)';
+  if (combined.length > 16500) {
+    return combined.slice(0, 16500) + '\n...(总览已截断；无需重复调用 all，请直接传 kind="bootstrap" 或 kind="rules"|"skills"|"memory" + query 查询)';
   }
   return combined;
 }
@@ -1878,57 +2244,7 @@ function detectMultiModuleResearchHint(rawPrompt) {
   return `⚡ 加速建议：当前问题涉及跨模块或较长调用链排查，建议首轮直接并行派发最多 ${MAX_CONCURRENT_SUBAGENTS} 个 \`web_subagent\` 分头调研（可与 \`get_context\` 同批发出），将多轮串行压缩为 1 轮。`;
 }
 
-function buildSystemToolProtocol(cwd, opts = {}) {
-  const workCwd = cwd || state.cwd || DEFAULT_CWD;
-  const displayCwd = toDisplayPath(workCwd);
-  const shellHint = IS_WIN ? 'PowerShell命令' : 'Shell命令';
-  const uiMode = normalizeUiMode(opts?.uiMode);
-  const modePolicy = getModePolicy(uiMode);
-  const researchHint = opts?.researchHint ? String(opts.researchHint).trim() : '';
-  const contextHints = opts?.contextHints ? String(opts.contextHints).trim() : '';
-
-  const actionPhrase = modePolicy.readOnly
-    ? '从工作区摘取文件片段、搜索符号或查阅规范'
-    : '从工作区摘取文件片段、搜索符号、查阅规范或应用代码改动';
-
-  const lines = [
-    '### 工作区资料协作说明',
-    `仅输出纯文本分析；需${actionPhrase}时在回复末尾附 \`json:local-tool\` 数组清单。工作区: \`${displayCwd}\``,
-    modePolicy.protocolRule,
-    '```json:local-tool',
-    '[{"tool":"search_code","args":{"pattern":"sym","path":"src"}},{"tool":"read_file","args":{"path":"src/a.ts","startLine":1,"endLine":120}}]',
-    '```',
-    '可用工具（连续只读并行，路径支持相对/`~/`/绝对）：',
-    '- `get_context`: `{"kind":"rules|memory|skills|index|all","query":"关键词"}`',
-    '- `read_file`: `{"path":"...","startLine":1,"endLine":250}` | `list_dir` / `find_files`: `{"pattern":"*Cfg*","path":"..."}`',
-    '- `search_code`: `{"pattern":"词/正则","path":"目录","glob":"*.ts","maxCount":80}`',
-  ];
-
-  if (!modePolicy.readOnly) {
-    lines.push(
-      '- `edit_file`: `{"path":"...","target":"原文本","replacement":"新文本"}` | `write_file`: `{"path":"...","content":"全文"}`',
-      `- \`run_command\`: \`{"command":"${shellHint}","cwd":"目录","timeoutMs":180000}\``
-    );
-  } else {
-    lines.push(
-      `- \`run_command\`: \`{"command":"只读${shellHint}","cwd":"目录"}\`（Plan 模式硬禁写文件与写命令）`
-    );
-  }
-
-  lines.push(
-    '- `update_plan`: `{"goal":"目标","plan":[{"id":"p1","title":"步骤","status":"in_progress|completed"}],"addFinding":"发现"}`',
-    '- `mcp_list`: `{"server":"可选"}` | `mcp_call`: `{"server":"服务","mcpTool":"工具","args":{...}}`',
-    `- \`web_subagent\`: \`{"role":"researcher|reviewer|planner","task":"目标","readOnly":true,"maxSteps":4}\`（并行最多 **${MAX_CONCURRENT_SUBAGENTS}** 个）`,
-    '约定：先查证再作答，附清单即止；路径用反引号 `` `src/file:line` ``。'
-  );
-
-  if (contextHints) lines.push(contextHints);
-  if (researchHint) lines.push(researchHint);
-  lines.push('---');
-  return lines.join('\n');
-}
-
-function buildSubagentProtocol({ cwd, role, readOnly = true, maxSteps }) {
+function buildSubagentProtocol({ cwd, role, readOnly = true, maxSteps, shortSid = '' }) {
   const workCwd = cwd || state.cwd || DEFAULT_CWD;
   const displayCwd = toDisplayPath(workCwd);
   const shellHint = IS_WIN ? 'PowerShell命令' : 'Shell命令 (bash/zsh)';
@@ -1937,32 +2253,10 @@ function buildSubagentProtocol({ cwd, role, readOnly = true, maxSteps }) {
     rawRole: role,
     readOnly,
     maxSteps,
+    shortSid,
     shellHint,
   }).protocolText;
 }
-
-const VALID_LOCAL_TOOLS = [
-  'ws_info',
-  'get_context',
-  'read_file',
-  'read_image',
-  'edit_file',
-  'write_file',
-  'delete_file',
-  'search_code',
-  'find_files',
-  'list_dir',
-  'git_status',
-  'git_diff',
-  'git_log',
-  'run_command',
-  'job_output',
-  'confirm_action',
-  'mcp_list',
-  'mcp_call',
-  'update_plan',
-  'web_subagent',
-];
 
 function shortSidOf(sessionId) {
   const s = String(sessionId || '').trim();
@@ -1975,265 +2269,32 @@ function buildMcpSessionAnchor(cwd, shortSid, uiMode, opts = {}) {
   const displayCwd = toDisplayPath(cwd || state.cwd || DEFAULT_CWD);
   const mode = normalizeUiMode(uiMode);
   const policy = getModePolicy(mode);
-  const hints = opts?.contextHints ? `\n${String(opts.contextHints).trim()}` : '';
-  const modeHint = policy.readOnly
-    ? '当前为 Plan 只读规划模式，仅使用只读 MCP 工具查证并输出方案，禁止写文件或写命令。'
-    : '已连接 ZeroG 本地 MCP 工具，请直接调用 MCP 工具读写工作区、查 Git 或执行命令（勿输出 json:local-tool 文本块）。';
-  return [
+  const alwaysRules = Array.isArray(opts?.alwaysApplyRules) ? opts.alwaysApplyRules : [];
+  const contextHints = opts?.contextHints ? String(opts.contextHints).trim() : '';
+  const researchHint = opts?.researchHint ? String(opts.researchHint).trim() : '';
+  const taskStateBrief = opts?.taskStateBrief ? String(opts.taskStateBrief).trim() : '';
+
+  const lines = [
     `[ZeroG Workspace: sid=${shortSid} | cwd=${displayCwd} | mode=${mode}]`,
-    `（${modeHint} 调用工具时请在参数中带上 sid="${shortSid}" 以精确对齐当前 IDE 标签页。）${hints}`,
-    '---',
-  ].join('\n');
-}
+    `${policy.protocolRule} 调用原生 MCP 工具时请在参数中附带 \`sid="${shortSid}"\`。`,
+    '代码位置输出格式：引用本地文件与行号时**禁止**写 Markdown 链接 `[文件](路径)`（网页端会改写成 google.com 搜索链接），请一律使用行内反引号写 `` `相对路径:行号` `` 或 `` `相对路径:起始行-结束行` ``（IDE 会自动渲染为可点击跳转蓝链）。',
+  ];
 
-function tryParseJsonLenient(raw) {
-  const txt = String(raw || '').trim();
-  if (!txt) return null;
-  try {
-    return JSON.parse(txt);
-  } catch (_) {}
-  const noTrailingComma = txt.replace(/,\s*([\]}])/g, '$1');
-  try {
-    return JSON.parse(noTrailingComma);
-  } catch (_) {}
-  try {
-    const fixedSlashes = noTrailingComma.replace(/(?<!\\)\\(?![\\"/bfnrtu]|u[0-9a-fA-F]{4})/g, '\\\\');
-    return JSON.parse(fixedSlashes);
-  } catch (_) {}
-  return null;
-}
-
-function parseToolCallsFromMarkdown(rawMarkdown) {
-  if (!rawMarkdown) return null;
-  // 回复在代码块未闭合时被截取（或模型漏写结尾围栏）：补一个结尾围栏，避免整批工具调用被忽略
-  let markdownText = String(rawMarkdown).replace(/\r\n/g, '\n');
-  if ((markdownText.match(/```/g) || []).length % 2 === 1) markdownText += '\n```';
-  // 匹配所有代码块：显式标注的 local-tool/local-agent JSON 块按出现顺序合并，避免前序块被覆盖丢弃
-  const fenceRegex = /```([^\r\n]*)\r?\n([\s\S]*?)```/g;
-  const isValidToolSpecs = (arr) =>
-    arr.length > 0 && arr.every((x) => x && VALID_LOCAL_TOOLS.includes(x.tool || x.name));
-  let match;
-  const explicitSpecs = [];
-  let lastNaturalTask = null;
-  let fallbackJsonSpecs = null;
-
-  while ((match = fenceRegex.exec(markdownText)) !== null) {
-    const info = (match[1] || '').trim().toLowerCase();
-    const body = (match[2] || '').trim();
-    if (!body || body.includes('请在这里写你要交给本地 Agent 执行的具体任务')) continue;
-
-    // 1. 显式标记为 json:local-tool 或 local-tool
-    if (info.includes('local-tool') || info.includes('local-agent')) {
-      const cleaned = body.replace(/^#\s*@?local-(?:tool|agent)\s*\r?\n/i, '').trim();
-      const parsed = tryParseJsonLenient(cleaned);
-      if (parsed) {
-        const arr = Array.isArray(parsed) ? parsed : [parsed];
-        if (isValidToolSpecs(arr)) {
-          explicitSpecs.push(...arr);
-          continue;
-        }
-      }
-    }
-
-    // 2. 代码块首行是 # @local-tool 或 # @local-agent
-    const lines = body.split(/\r?\n/);
-    const firstLine = lines[0].trim();
-    if (/^#\s*@?local-(?:tool|agent)$/i.test(firstLine)) {
-      const rest = lines.slice(1).join('\n').trim();
-      if (!rest) continue;
-      const parsed = tryParseJsonLenient(rest);
-      if (parsed) {
-        const arr = Array.isArray(parsed) ? parsed : [parsed];
-        if (isValidToolSpecs(arr)) {
-          explicitSpecs.push(...arr);
-        }
-      } else {
-        lastNaturalTask = { kind: 'natural-task', task: rest };
-      }
-      continue;
-    }
-
-    // 3. 未标注 local-tool 的普通 JSON 代码块，仅当无显式工具块且位于回复末尾（后续非空文本 <= 80 字符）时才兜底触发，
-    // 避免正文中间用于说明协议/示范的示例 JSON 被误当成真实工具调用执行
-    const afterBlockText = markdownText.slice(match.index + match[0].length).trim();
-    if (
-      explicitSpecs.length === 0 &&
-      afterBlockText.length <= 80 &&
-      ((body.startsWith('[') && body.endsWith(']')) || (body.startsWith('{') && body.endsWith('}')))
-    ) {
-      const parsed = tryParseJsonLenient(body);
-      if (parsed) {
-        const arr = Array.isArray(parsed) ? parsed : [parsed];
-        if (isValidToolSpecs(arr)) {
-          fallbackJsonSpecs = arr;
-        }
-      }
-    }
+  if (alwaysRules.length) {
+    const ruleSummary = alwaysRules
+      .slice(0, 8)
+      .map((r) => `\`${path.basename(r.path)}\`${r.title && r.title !== path.basename(r.path) ? `(${r.title.slice(0, 22)})` : ''}`)
+      .join('、');
+    lines.push(
+      `常驻工程规则 (${alwaysRules.length} 份): ${ruleSummary}${alwaysRules.length > 8 ? ' 等' : ''}。` +
+        '涉及代码修改、排查或特定流程前，先调用一次 `get_context(kind="bootstrap", prompt="<任务摘要>", includeContent=true)` 一次性加载规则正文与匹配技能（同类查询只调一次，勿重复调用）。'
+    );
   }
-  if (explicitSpecs.length > 0) return { kind: 'json-tools', specs: explicitSpecs };
-  if (lastNaturalTask) return lastNaturalTask;
-  if (fallbackJsonSpecs) return { kind: 'json-tools', specs: fallbackJsonSpecs };
-
-  // 4. 兜底：模型没写围栏，直接在回复末尾输出了 [{"tool": ...}] 数组
-  const tailIdx = markdownText.lastIndexOf('[{');
-  const altIdx = markdownText.lastIndexOf('[\n');
-  const start = Math.max(tailIdx, altIdx);
-  if (start >= 0) {
-    const tail = markdownText.slice(start).replace(/```\s*$/, '').trim();
-    const end = tail.lastIndexOf(']');
-    if (end > 0) {
-      const arr = tryParseJsonLenient(tail.slice(0, end + 1));
-      if (Array.isArray(arr) && arr.length && arr.every((x) => x && VALID_LOCAL_TOOLS.includes(x.tool || x.name))) {
-        return { kind: 'json-tools', specs: arr };
-      }
-    }
-  }
-  return null;
-}
-
-function findTrailingCodeBlock(rawMarkdown) {
-  const text = String(rawMarkdown || '').replace(/\r\n/g, '\n');
-  const fenceIndices = [];
-  const fenceLineRe = /^[ \t]*```([^\n]*)$/gm;
-  let m;
-  while ((m = fenceLineRe.exec(text)) !== null) {
-    fenceIndices.push({
-      start: m.index,
-      end: m.index + m[0].length,
-      info: String(m[1] || '').trim(),
-    });
-  }
-  if (!fenceIndices.length) return null;
-
-  let openFence;
-  let closeFence = null;
-  if (fenceIndices.length % 2 === 1) {
-    openFence = fenceIndices[fenceIndices.length - 1];
-  } else {
-    openFence = fenceIndices[fenceIndices.length - 2];
-    closeFence = fenceIndices[fenceIndices.length - 1];
-  }
-
-  const tailAfter = closeFence ? text.slice(closeFence.end).trim() : '';
-  if (tailAfter.length > 80) return null;
-
-  const bodyStart = openFence.end + (text[openFence.end] === '\n' ? 1 : 0);
-  const bodyEnd = closeFence ? closeFence.start : text.length;
-  return {
-    prefixText: text.slice(0, openFence.start).trimEnd(),
-    info: openFence.info.toLowerCase(),
-    body: text.slice(bodyStart, bodyEnd),
-    unclosed: !closeFence,
-  };
-}
-
-function isTruncatedToolCallReply(rawMarkdown) {
-  const text = String(rawMarkdown || '').replace(/\r\n/g, '\n').trim();
-  if (!text) return false;
-  if (parseToolCallsFromMarkdown(text)) return false;
-
-  const block = findTrailingCodeBlock(text);
-  if (block) {
-    const body = block.body.trim();
-    if (!body) return block.unclosed && (block.info.includes('local-tool') || block.info.includes('local-agent'));
-    if (block.info.includes('local-tool') || block.info.includes('local-agent')) {
-      return true;
-    }
-    if (/^#\s*@?local-(?:tool|agent)\b/i.test(body)) {
-      return true;
-    }
-    if (
-      (body.startsWith('[') || body.startsWith('{')) &&
-      (/"tool"\s*:|"args"\s*:|\[\s*\{\s*"tool/i.test(body) || (block.unclosed && /^\[\s*\{\s*"t/i.test(body)))
-    ) {
-      return true;
-    }
-  }
-
-  const tail = text.slice(-450);
-  if (/(?:```(?:json:local-tool|local-tool)\b|\[\s*\{\s*"tool"\s*:)/i.test(tail)) {
-    return true;
-  }
-  return false;
-}
-
-function extractCompleteReadOnlyToolsFromTruncatedStream(rawMarkdown) {
-  const text = String(rawMarkdown || '').replace(/\r\n/g, '\n');
-  if (!text || parseToolCallsFromMarkdown(text)) return null;
-
-  let prefixText = '';
-  let body = '';
-  const block = findTrailingCodeBlock(text);
-  if (block) {
-    prefixText = block.prefixText;
-    body = block.body.trim();
-  } else {
-    const startIdx = Math.max(text.lastIndexOf('[{'), text.lastIndexOf('[\n'));
-    if (startIdx < 0) return null;
-    prefixText = text.slice(0, startIdx).trimEnd();
-    body = text.slice(startIdx).trim();
-  }
-
-  body = body.replace(/^#\s*@?local-(?:tool|agent)\s*\n/i, '').trim();
-  const arrStart = body.indexOf('[');
-  if (arrStart < 0) return null;
-
-  const specs = [];
-  let inStr = false;
-  let escape = false;
-  let depth = 0;
-  let objStart = -1;
-
-  for (let i = arrStart + 1; i < body.length; i++) {
-    const ch = body[i];
-    if (inStr) {
-      if (escape) {
-        escape = false;
-      } else if (ch === '\\') {
-        escape = true;
-      } else if (ch === '"') {
-        inStr = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inStr = true;
-      continue;
-    }
-    if (ch === '{') {
-      if (depth === 0) objStart = i;
-      depth += 1;
-    } else if (ch === '}') {
-      if (depth > 0) depth -= 1;
-      if (depth === 0 && objStart >= 0) {
-        const snippet = body.slice(objStart, i + 1);
-        objStart = -1;
-        const parsed = tryParseJsonLenient(snippet);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          return null;
-        }
-        const toolName = String(parsed.tool || parsed.name || '').trim();
-        if (!VALID_LOCAL_TOOLS.includes(toolName)) {
-          return null;
-        }
-        // 保守安全：截断流里仅抢救纯只读工具，避免半截写操作/命令破坏原子性
-        if (!PARALLEL_LOCAL_TOOLS.has(toolName)) {
-          return null;
-        }
-        specs.push(parsed);
-      }
-    }
-  }
-
-  if (!specs.length) return null;
-  const fencedJson = '```json:local-tool\n' + JSON.stringify(specs, null, 2) + '\n```';
-  const normalizedMarkdown = prefixText ? `${prefixText}\n\n${fencedJson}` : fencedJson;
-  return {
-    kind: 'json-tools',
-    specs,
-    partialRescued: true,
-    normalizedMarkdown,
-  };
+  if (contextHints) lines.push(contextHints);
+  if (taskStateBrief) lines.push(`前序任务进度:\n${taskStateBrief}`);
+  if (researchHint) lines.push(researchHint);
+  lines.push('---');
+  return lines.join('\n');
 }
 
 function isCompleteLongAnswerForRescue(rawText) {
@@ -2241,11 +2302,6 @@ function isCompleteLongAnswerForRescue(rawText) {
   if (trimmed.length < 400) return false;
   if (isCannedRefusalReply(trimmed) || isTransientErrorReply(trimmed)) return false;
   if ((trimmed.match(/```/g) || []).length % 2 !== 0) return false;
-  if (isTruncatedToolCallReply(trimmed)) return false;
-  const tail = trimmed.slice(-240);
-  if (/json:local-tool|#\s*@?local-(?:tool|agent)|\[\s*\{\s*"tool"|"tool"\s*:/i.test(tail)) {
-    return false;
-  }
   return true;
 }
 
@@ -2533,7 +2589,7 @@ class LocalAcpBridge {
 
 const acpBridge = new LocalAcpBridge();
 
-// ─── WebBrain ReAct 状态机与浏览器模型控制 (支持多标签页独立会话游标并发) ───
+// ─── WebBrain 原生 MCP 状态机与浏览器模型控制 (支持多标签页独立会话游标并发) ───
 let lastBrowserHeartbeat = 0;
 const webTasks = new Map(); // requestId -> task
 const pendingBrowserOps = new Map(); // opId -> { resolve, reject, timer }
@@ -2687,6 +2743,9 @@ function normalizePulledWebConversation(rawConv) {
     turns,
   };
 }
+const BOGUS_WEB_MODEL_HEADER_RE =
+  /^(?:Gemini(?:\s*(?:Carbon|Neon|Argon|Hydrogen|Pro|Flash(?:-Lite)?|Ultra))?|对话|聊天|任务|任务模式|Chat|Tasks?)$/i;
+
 function normalizeDiscoveredWebModels(rawList) {
   if (!Array.isArray(rawList)) return [];
   const out = [];
@@ -2696,6 +2755,7 @@ function normalizeDiscoveredWebModels(rawList) {
     if (!label) continue;
     const id = String(typeof item === 'object' && item?.id ? item.id : label).trim();
     const description = typeof item === 'object' && item?.description ? String(item.description).trim() : '';
+    if (!description && BOGUS_WEB_MODEL_HEADER_RE.test(label)) continue;
     const key = label.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -2747,9 +2807,6 @@ const CANNED_REFUSAL_RE =
   /^(?:[•·\-\s]*)(?:请?恕我爱莫能助|由于(?:我的)?(?:程序代码|程序逻辑|程序设计|系统|技术|功能|能力)?的?(?:局限|限制)[\s\S]{0,60}|我(?:只会|只能|仅能)(?:生成|处理|回复)文本|我(?:只是|仅是)(?:一个|一名)?(?:基于文本的\s*|文本\s*|大型?\s*)?(?:AI|人工智能|语言模型)|(?:身为|作为|我是)(?:一个|一名)?(?:基于文本的\s*|文本\s*|大型?\s*)?(?:AI|人工智能|语言模型)[\s\S]{0,80}?(?:无法|不能|没(?:有)?办法|没法子?|办不到|做不到|帮不了|帮不上|帮上忙|爱莫能助|无能为力|无权|不支持|尚未支持|超出|理解不了|不具备|能力有限|还?在学习|没有学会|还没学会)|(?:很?抱歉|对不起|不好意思)[，,、\s]*(?:我)?(?:目前|暂时|实在)?(?:无法|不能|没(?:有)?办法|没法子?|办不到|做不到|无能为力)(?:提供|协助|帮助|处理|回答|满足|理解|帮上忙|办到|做到)?|我(?:目前|暂时)?(?:无法|不能|没(?:有)?办法|没法子?|办不到|做不到)(?:提供这方面的帮助|提供帮助|协助(?:您|你)?|帮(?:助)?(?:您|你)|满足(?:您|你)|回答这个问题|理解这个问题|帮上忙|帮到你|办到|做到|处理(?:您|你)的(?:这个)?请求)|(?:(?:你|您)提出的问题|这个问题|(?:你|您)的请求|该问题|这)?超出了我的(?:程序逻辑|设计用途|能力|处理|知识|服务|使用)?(?:范畴|范围|用途)|我(?:目前)?(?:还|仍)(?:在学习如何|没有学会|还没学会|不具备|无法)(?:回答|处理|理解|协助)|Sorry,?\s+I\s+(?:can'?t|cannot|am\s+unable\s+to|am\s+not\s+able\s+to)\s+(?:help|assist)|I'?m\s+(?:just|only)\s+an?\s+(?:text-based\s+)?(?:AI|language\s+model)|(?:I'?m|As)\s+an?\s+(?:text-based\s+)?(?:AI|language\s+model)\b[\s\S]{0,100}?(?:can'?t|cannot|unable|not\s+able|don'?t\s+have\s+the\s+ability|outside|beyond|capacity|help|assist|programmed)|I\s+(?:only|can\s+only)\s+(?:generate|process|work\s+with)\s+text|I\s+(?:can'?t|cannot|am\s+unable\s+to|am\s+not\s+(?:able|programmed)\s+to)\s+(?:help|assist)(?:\s+you)?\s+with\s+(?:that|this)|(?:That|This|Your\s+(?:request|question))\s+is\s+(?:outside|beyond)\s+(?:of\s+)?my\s+(?:capabilities|abilities|programming|scope|design)|I'?m\s+still\s+learning\s+how\s+to\s+answer\s+this\s+question)[\s\S]{0,140}$/i;
 const TRANSIENT_ERROR_REPLY_RE =
   /^(?:[•·\-\s]*)(?:I\s+encountered\s+an\s+error(?:\s+doing\s+what\s+you\s+asked)?[\s.,!?:;]*(?:Could\s+you\s+try\s+again\??|Please\s+try\s+again\.?)?|Something\s+went\s+wrong[\s.,!?:;]*(?:Please\s+try\s+again\.?|Could\s+you\s+try\s+again\??)?|Sorry,?\s+(?:I\s+)?(?:encountered\s+an\s+error|something\s+went\s+wrong|couldn'?t\s+(?:process|complete)\s+your\s+request)[\s\S]{0,120}|There\s+was\s+an\s+error\s+generating\s+a\s+response[\s\S]{0,120}|An\s+error\s+occurred[\s.,!?:;]*(?:Please\s+try\s+again\.?)?|A\s+network\s+error\s+occurred[\s\S]{0,120}|Unable\s+to\s+(?:process|complete)\s+your\s+request[\s\S]{0,120}|(?:执行|处理)(?:您|你)的请求时(?:遇到错误|出错)[\s\S]{0,80}|(?:抱歉[，,]?\s*)?(?:出了点问题|出错了|生成回复时出错|无法处理(?:您|你)的请求|系统繁忙)[。，,.！!\s]*(?:请(?:稍后)?(?:再试|重试)[。！!]?)?)$/i;
-const FALSE_LIMIT_RE =
-  /(?:本轮|当前|会话)?(?:工具调用|工具|调用)(?:次数|步数|配额|预算).{0,12}(?:已达上限|达到上限|已用完|用尽|清零|耗尽)|已达到工具调用上限/;
-
 function isCannedRefusalReply(text) {
   const trimmed = String(text || '').trim();
   if (!trimmed || trimmed.length > 240) return false;
@@ -2766,45 +2823,22 @@ function isTransientErrorReply(text) {
 }
 
 const MAX_CONCURRENT_SUBAGENTS = Math.max(1, Math.min(4, Number(process.env.WEB_SUBAGENT_CONCURRENCY || 2)));
-const REACT_STEP_MIN_DELAY_MS = Math.max(0, Number(process.env.WEB_REACT_MIN_DELAY_MS ?? 2200));
-const REACT_STEP_JITTER_MS = Math.max(0, Number(process.env.WEB_REACT_JITTER_MS ?? 2000));
 const REFUSAL_RETRY_BASE_MS = Math.max(0, Number(process.env.WEB_REFUSAL_RETRY_BASE_MS ?? 2500));
 
-function computeReActStepDelayMs(step, everRefused = false) {
-  if (REACT_STEP_MIN_DELAY_MS <= 0 && REACT_STEP_JITTER_MS <= 0) return 0;
-  // 测试或显式极速模式保持原样不放大
-  if (REACT_STEP_MIN_DELAY_MS <= 100 && REACT_STEP_JITTER_MS === 0) return REACT_STEP_MIN_DELAY_MS;
-  let minFactor = 1;
-  let jitterFactor = 1;
-  if (everRefused || step >= 6) {
-    minFactor = 2.0;
-    jitterFactor = 1.5;
-  } else if (step >= 3) {
-    minFactor = 1.45;
-    jitterFactor = 1.25;
-  }
-  const base = Math.round(REACT_STEP_MIN_DELAY_MS * minFactor);
-  const jitter = Math.round(REACT_STEP_JITTER_MS * jitterFactor);
-  return base + (jitter > 0 ? Math.floor(Math.random() * jitter) : 0);
-}
-
 function buildRolloverHandoffPrompt(task, opts = {}) {
-  const protocol = buildSystemToolProtocol(task.cwd, {
-    ...(task.protocolOpts || {}),
-    uiMode: task.uiMode,
-  });
-  const rawQuestion = normalizeHomePathsInText(
-    stripInjectedUserPrefixes(task.rawUserPrompt || '').cleanText || task.rawUserPrompt || ''
-  )
-    .trim()
-    .slice(0, 1400);
-
+  const shortSid = task.shortSid || shortSidOf(task.sessionId || task.requestId);
   let taskStateBrief = typeof opts.taskStateBrief === 'string' ? opts.taskStateBrief.trim() : '';
   if (!taskStateBrief && task.sessionId && !task.isSubagent) {
     try {
       taskStateBrief = formatTaskStateForHandoff(loadTaskState(task.sessionId, task.uiMode));
     } catch (_) {}
   }
+  const anchor = buildMcpSessionAnchor(task.cwd, shortSid, task.uiMode, { taskStateBrief });
+  const rawQuestion = normalizeHomePathsInText(
+    stripInjectedUserPrefixes(task.rawUserPrompt || '').cleanText || task.rawUserPrompt || ''
+  )
+    .trim()
+    .slice(0, 1400);
 
   // 去重整理已执行工具记录，避免新窗口重复读相同文件
   const toolLines = [];
@@ -2821,19 +2855,14 @@ function buildRolloverHandoffPrompt(task, opts = {}) {
   const prevAnalysis = normalizeHomePathsInText(stripRawLocalToolBlocks(task.accumulatedPrefixText || ''))
     .trim()
     .slice(-2200);
-  const latestToolBlock = typeof opts.latestToolBlock === 'string' ? opts.latestToolBlock.trim() : '';
-  const recentSnippet =
-    !latestToolBlock && task.lastToolResultText
-      ? buildSanitizedRetrySummary(task.lastToolResultText, 2400, false)
-      : '';
 
   const introLine =
     opts.reason === 'proactive'
-      ? '原对话窗口已达到上下文预算阈值，已主动保存任务状态并切换到新的干净窗口无损续跑。请基于以下摘要与最新一批资料直接推进剩余分析或修改，避免重复读取已列出的相同范围。'
-      : '刚才的对话窗口因内容较长中断，已切换到新的干净窗口续接。请基于以下摘要直接推进剩余分析或修改，避免重复读取已列出的相同范围。';
+      ? '原对话窗口已达到上下文预算阈值，已主动保存任务状态并切换到新的干净窗口无损续跑。请基于以下摘要通过原生 MCP 工具继续推进剩余分析或修改，避免重复读取已列出的相同范围。'
+      : '刚才的对话窗口因内容较长中断，已切换到新的干净窗口续接。请基于以下摘要通过原生 MCP 工具直接推进剩余分析或修改，避免重复读取已列出的相同范围。';
 
   const sections = [
-    protocol,
+    anchor,
     '',
     '### 续接前序任务摘要',
     introLine,
@@ -2841,30 +2870,16 @@ function buildRolloverHandoffPrompt(task, opts = {}) {
   if (rawQuestion) {
     sections.push('', '#### 原始需求', rawQuestion);
   }
-  if (taskStateBrief) {
-    sections.push('', '#### 任务状态与关键发现', taskStateBrief);
-  }
   if (toolLines.length) {
     sections.push('', `#### 已查阅与操作记录 (${toolLines.length} 项)`, toolLines.join('\n'));
   }
   if (prevAnalysis) {
     sections.push('', '#### 已有阶段性分析', prevAnalysis);
   }
-  if (opts.steerBlock) {
-    sections.push('', String(opts.steerBlock).trim());
-  }
-  if (opts.loopGuardDirective) {
-    sections.push('', String(opts.loopGuardDirective).trim());
-  }
-  if (latestToolBlock) {
-    sections.push('', latestToolBlock);
-  } else if (recentSnippet) {
-    sections.push('', '#### 最近一批补充资料摘录', '```text', recentSnippet, '```');
-  }
   sections.push(
     '',
     opts.nextStepInstruction ||
-      '请承接以上进展继续完成任务：若还需补充查证或修改，建议本次仅附 1~2 个精简的 `json:local-tool` 清单；若已有足够信息，请直接给出纯文本最终结论（路径用反引号 `` `path:line` ``）。'
+      '请承接以上进展继续完成任务：如需补充查证或修改请直接调用原生 MCP 工具；若已有足够信息，请直接给出纯文本最终结论（路径用反引号 `` `path:line` ``）。'
   );
   return sections.join('\n');
 }
@@ -2988,6 +3003,14 @@ async function runWebSubagentTool(args, workCwd, execContext = {}) {
       output: '浏览器扩展离线，无法启动 web_subagent（请确认 Chrome 已打开并启用 ZeroG Code Bridge 扩展）',
     };
   }
+  if (!mcpRelay.isOnline()) {
+    return {
+      ok: false,
+      tool: 'web_subagent',
+      title: role,
+      output: 'Web MCP 隧道离线，无法启动 web_subagent（请先在 VS Code 执行 /webmcp 连接隧道）',
+    };
+  }
 
   const parentTask = execContext.parentTask || null;
   const isParentCancelled = () => Boolean(execContext.isCancelled?.() || parentTask?.status === 'cancelled');
@@ -3056,14 +3079,22 @@ async function runWebSubagentTool(args, workCwd, execContext = {}) {
   const parentShort = String(parentTask?.sessionId || 'root').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'root';
   const subRequestId = `wb_sub_${Date.now()}_${rand}`;
   const subSessionId = `sub_${parentShort}_${Date.now().toString(36)}_${rand}`;
-  const subPrompt = `${buildSubagentProtocol({ cwd: subCwd, role, readOnly, maxSteps })}\n\n### 你的子任务\n${taskText}`;
+  const subShortSid = shortSidOf(subSessionId);
+  const subPrompt = `${buildSubagentProtocol({ cwd: subCwd, role, readOnly, maxSteps, shortSid: subShortSid })}\n\n### 你的子任务\n${taskText}`;
 
   const subTask = {
     requestId: subRequestId,
     sessionId: subSessionId,
+    shortSid: subShortSid,
+    toolTransport: 'mcp',
+    webTaskMode: true,
+    mcpInFlight: 0,
+    mcpCallCount: 0,
+    lastMcpActivityAt: 0,
     isSubagent: true,
     parentRequestId: parentTask?.requestId || '',
     subagentRole: role,
+    uiMode: readOnly ? 'plan' : 'accept-edits',
     readOnly,
     childRequestIds: new Set(),
     cwd: subCwd,
@@ -3073,7 +3104,7 @@ async function runWebSubagentTool(args, workCwd, execContext = {}) {
     webChatUrl: '',
     webCursor: null,
     autoCloseTab: true,
-    serverReAct: true,
+    serverReAct: false,
     maxSteps,
     step: 0,
     images: null,
@@ -3299,6 +3330,8 @@ async function runWebCompactSummarizer({
     webChatUrl: '',
     webCursor: null,
     autoCloseTab: true,
+    toolTransport: 'none',
+    webTaskMode: false,
     serverReAct: false,
     maxSteps: 1,
     step: 0,
@@ -3359,196 +3392,6 @@ async function runWebCompactSummarizer({
     releaseSubagentSlot();
     scheduleSubagentTabClose(subSessionId, cmpTask.webChatUrl, closeDelayMs);
   }
-}
-
-async function runReActToolStep(task, parsedCall) {
-  const callSig = JSON.stringify(parsedCall);
-  if (callSig === task.lastCallSig) {
-    task.sameCallStreak = (task.sameCallStreak || 0) + 1;
-  } else {
-    task.lastCallSig = callSig;
-    task.sameCallStreak = 1;
-  }
-
-  let toolResultText = '';
-  let batchResults = [];
-  if (parsedCall.kind === 'json-tools') {
-    log(
-      `[WebBrain ReAct${task.isSubagent ? `:Sub:${task.subagentRole || ''}` : ''}] 本地零 Token 执行 ${parsedCall.specs.length} 个工具...`
-    );
-    toolResultText = await LocalToolExecutor.executeBatch(
-      parsedCall.specs,
-      task.cwd,
-      (toolProgress) => upsertWebTaskTool(task, toolProgress),
-      {
-        parentTask: task,
-        protocolOpts: task.protocolOpts || {},
-        uiMode: task.uiMode,
-        isSubagent: Boolean(task.isSubagent),
-        readOnly: Boolean(task.readOnly),
-        isCancelled: () => task.status === 'cancelled',
-        onBatchResults: (resList) => {
-          batchResults = Array.isArray(resList) ? resList : [];
-        },
-      }
-    );
-  } else if (parsedCall.kind === 'natural-task') {
-    if (state.backend === 'agy') {
-      const r = await acpBridge.ask(parsedCall.task, { cwd: task.cwd });
-      toolResultText = r.reply;
-    } else {
-      toolResultText =
-        '当前为本地工具模式，请使用 ```json:local-tool 数组格式调用 get_context / read_file / search_code / find_files / list_dir / run_command / mcp_call / web_subagent。';
-    }
-  }
-
-  if (task.sameCallStreak >= 3) {
-    toolResultText += '\n\n注意：你已连续 3 次发起完全相同的请求，请基于已有结果推进下一步或调整参数。';
-  }
-
-  // 渐进式拟人冷却间隔，长对话/曾触发拦截时自动拉宽步间节奏，降低高频自动化风控概率
-  const delayMs = computeReActStepDelayMs(task.step || 0, Boolean(task.everRefused));
-  if (delayMs > 0) {
-    await new Promise((r) => setTimeout(r, delayMs));
-  }
-  if (task.status === 'cancelled') {
-    task.runningTools = false;
-    return;
-  }
-
-  const prevStepReplyChars = String(task.currentStepText || '').length;
-  task.lastToolResultText = sanitizeToolOutputForWeb(String(toolResultText || '')).slice(0, 24500);
-  task.accumulatedPrefixText = task.text + '\n\n';
-  task.currentStepText = '';
-  task.bestStepText = '';
-  const hadPartialRescue = Boolean(task.partialRescueNotice);
-  task.partialRescueNotice = false;
-  task.step += 1;
-  // 默认 maxSteps === 0 表示无步数上限；只有显式设置了 maxSteps > 0 时才会在末步收尾
-  const isFinal = task.maxSteps > 0 && task.step >= task.maxSteps - 1;
-  if (isFinal) task.forcedFinal = true;
-  const headerSuffix =
-    task.maxSteps > 0 ? ` · 剩余 ${Math.max(0, task.maxSteps - task.step - 1)} 批` : '';
-  const partialHint = hadPartialRescue
-    ? '（注：上一条回复在生成后续清单中途被网页中断，已先整理已完整收到的只读资料；如需继续建议单批仅附 1~2 项精简查询。）\n'
-    : '';
-  const batchSpecs = parsedCall?.kind === 'json-tools' && Array.isArray(parsedCall.specs) ? parsedCall.specs : [];
-  const usedSubagentThisBatch = batchSpecs.some((s) => (s?.tool || s?.name) === 'web_subagent');
-  const isPureLocalReadBatch =
-    batchSpecs.length > 0 &&
-    !usedSubagentThisBatch &&
-    batchSpecs.every((s) => {
-      const t = s?.tool || s?.name;
-      return t === 'read_file' || t === 'search_code' || t === 'find_files' || t === 'list_dir';
-    });
-  if (!task.isSubagent) {
-    if (usedSubagentThisBatch) task.readOnlyStreak = 0;
-    else if (isPureLocalReadBatch) task.readOnlyStreak = (task.readOnlyStreak || 0) + 1;
-    else task.readOnlyStreak = 0;
-  }
-  const serialSubagentHint =
-    !task.isSubagent && !isFinal && (task.readOnlyStreak || 0) >= 2
-      ? `\n⚡ 加速提示：已连续串行检索 ${task.readOnlyStreak} 批；若后续仍需追踪其他模块或长调用链，建议本轮直接并行派发最多 ${MAX_CONCURRENT_SUBAGENTS} 个 \`web_subagent\` 一次性收口，减少来回轮次。`
-      : '';
-
-  const nextStepInstruction = isFinal
-    ? task.isSubagent
-      ? `已补充 ${task.step} 批资料，请立即基于以上内容输出精炼结构化结论（控制在 600 字内，文件路径用反引号 \`src/file:line\`），不再附清单块。`
-      : `本轮已补充 ${task.step} 批资料，请基于以上内容直接给出最终或阶段性纯文本结论，并说明待确认项，不再附清单块。`
-    : task.isSubagent
-      ? `${partialHint}以上是你要的资料。若核心位置被截断请立即补读该行段，否则请合并只读查询尽早收口；证据充分后直接输出精炼结论（路径用反引号 \`\` \`path:line\` \`\`）。`
-      : `${partialHint}以上是你要的资料。若还需${task.readOnly ? '查证' : '查看或改动'}其他位置，请继续在末尾附精简 \`json:local-tool\` 清单（已知单点直查 1~3 项，跨模块调研可并行派发最多 ${MAX_CONCURRENT_SUBAGENTS} 个 \`web_subagent\`）；若信息已足够，请直接给出纯文本结论（路径用反引号 \`\` \`path:line\` \`\`）。${serialSubagentHint}`;
-
-  // Phase 3 & 4：记录工具批次审计事件、Break-Loop 熔断检测与 Steer 纠偏注入
-  if (!task.isSubagent) {
-    appendSessionEvent(task.sessionId, 'tool_batch', {
-      requestId: task.requestId,
-      step: task.step,
-      tools: batchResults.map((r) => ({ tool: r.tool, ok: Boolean(r.ok), title: String(r.title || '').slice(0, 60) })),
-    });
-  }
-  const loopGuardRes = !task.isSubagent && batchResults.length ? evaluateBatchLoopGuard(task, batchResults) : { triggered: false, directive: '' };
-  if (loopGuardRes.triggered) {
-    appendSessionEvent(task.sessionId, 'loop_guard', {
-      requestId: task.requestId,
-      step: task.step,
-      code: loopGuardRes.code,
-      reason: loopGuardRes.reason,
-    });
-  }
-  const steerRes = !task.isSubagent ? drainSteerBlock(task) : { count: 0, block: '' };
-  if (steerRes.count > 0) {
-    appendSessionEvent(task.sessionId, 'steer_injected', {
-      requestId: task.requestId,
-      step: task.step,
-      count: steerRes.count,
-    });
-  }
-
-  // Phase 2：累计上下文预算并在达到阈值时触发 Proactive Rollover（主动换页压缩）
-  let proactiveRolloverTriggered = false;
-  if (!task.isSubagent && !isFinal && task.webChatUrl) {
-    try {
-      const charsDelta = String(task.lastToolResultText || '').length + prevStepReplyChars;
-      const st = bumpContextBudget(task.sessionId, { stepDelta: 1, charsDelta, mode: task.uiMode });
-      const rolloverCheck = shouldProactiveRollover(st);
-      if (rolloverCheck.needed) {
-        proactiveRolloverTriggered = true;
-        task.proactiveRolledOver = true;
-        task.hasAutoRolledOver = true;
-        task.proactiveRolloverCount = (task.proactiveRolloverCount || 0) + 1;
-        task.rolledOverFromWebChatUrl = task.webChatUrl;
-        task.forceNewChatNextDispatch = true;
-        task.webChatUrl = '';
-        task.webCursor = null;
-        const resetSt = bumpContextBudget(task.sessionId, { resetTabBudget: true, mode: task.uiMode });
-        const handoffBrief = formatTaskStateForHandoff(resetSt);
-        task.rolledOverSummary = handoffBrief;
-        task.thoughts = [
-          task.thoughts,
-          `🔄 上下文预算达到主动换页阈值（${rolloverCheck.reason}），已自动保存进度并切换全新网页页签无损续跑…`,
-        ].filter(Boolean).join('\n');
-        appendSessionEvent(task.sessionId, 'proactive_rollover', {
-          requestId: task.requestId,
-          step: task.step,
-          reason: rolloverCheck.reason,
-          oldUrl: task.rolledOverFromWebChatUrl,
-          rolloverIndex: task.proactiveRolloverCount,
-        });
-        const latestToolBlock = [
-          `#### 最新一批工作区资料（第 ${task.step} 批${headerSuffix}）`,
-          '```text',
-          task.lastToolResultText,
-          '```',
-        ].join('\n');
-        task.currentStepPrompt = buildRolloverHandoffPrompt(task, {
-          reason: 'proactive',
-          taskStateBrief: handoffBrief,
-          steerBlock: steerRes.block || '',
-          loopGuardDirective: loopGuardRes.triggered ? loopGuardRes.directive : '',
-          latestToolBlock,
-          nextStepInstruction,
-        });
-      }
-    } catch (_) {}
-  }
-
-  if (!proactiveRolloverTriggered) {
-    task.currentStepPrompt = [
-      steerRes.block || '',
-      loopGuardRes.triggered ? loopGuardRes.directive : '',
-      `### 补充的工作区资料（第 ${task.step} 批${headerSuffix}）`,
-      '```text',
-      task.lastToolResultText,
-      '```',
-      nextStepInstruction,
-    ].filter(Boolean).join('\n');
-  }
-  task.retryAttempt = 0;
-  task.runningTools = false;
-  task.status = 'queued';
-  task.dispatched = false;
-  task.updatedAt = Date.now();
 }
 
 // 看门狗：区分真实内容进展（lastProgressAt）、活跃流式生成（activelyGenerating）与空心跳（lastReportAt），杜绝旧节点误判或空心跳导致的死锁
@@ -3672,10 +3515,96 @@ function summarizeWebUsage() {
   };
 }
 
-// ─── 远程原生 MCP 隧道与 4 层会话对齐（VS Code 对话窗 ↔ Gemini 网页 ↔ VPS MCP Relay）───
+// ─── 远程原生 MCP 隧道与多维会话对齐（VS Code 会话 UUID ↔ shortSid ↔ webChatUrl ↔ Mcp-Session-Id）───
 const mcpSessionBindings = new Map(); // mcpSessionId -> { zeroGSid, shared, updatedAt }
+const mcpSessionLoopGuards = new Map(); // standalone mcpSessionId -> { loopGuard, updatedAt }
+const sessionRegistry = new Map(); // sessionId -> { sessionId, shortSid, cwd, uiMode, webChatUrl, lastRequestId, updatedAt }
+const shortSidIndex = new Map(); // shortSid -> sessionId
 const deferredMcpActions = new Map(); // actionId -> { status, tool, title, result, createdAt }
 const REMOTE_MCP_SYNC_APPROVAL_WAIT_MS = 42000;
+let sessionRegistryHydrated = false;
+
+function registerSessionMeta({ sessionId, shortSid = '', cwd = '', uiMode = '', webChatUrl = '', requestId = '' } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid || sid.startsWith('mcp_')) return null;
+  const sSid = String(shortSid || shortSidOf(sid)).trim();
+  const prev = sessionRegistry.get(sid) || {
+    sessionId: sid,
+    shortSid: sSid,
+    cwd: '',
+    uiMode: '',
+    webChatUrl: '',
+    lastRequestId: '',
+    updatedAt: 0,
+  };
+  const next = {
+    sessionId: sid,
+    shortSid: sSid || prev.shortSid,
+    cwd: cwd || prev.cwd,
+    uiMode: uiMode || prev.uiMode,
+    webChatUrl: webChatUrl || prev.webChatUrl,
+    lastRequestId: requestId || prev.lastRequestId,
+    updatedAt: Date.now(),
+  };
+  sessionRegistry.set(sid, next);
+  if (next.shortSid) shortSidIndex.set(next.shortSid, sid);
+  return next;
+}
+
+function hydrateSessionRegistryFromDisk() {
+  if (sessionRegistryHydrated) return;
+  sessionRegistryHydrated = true;
+  const sessionsDir = process.env.WEB_BRIDGE_SESSIONS_DIR || path.join(DIR, 'sessions');
+  try {
+    if (!fs.existsSync(sessionsDir)) return;
+    for (const f of fs.readdirSync(sessionsDir)) {
+      if (!f.endsWith('.state.json')) continue;
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(sessionsDir, f), 'utf8'));
+        const sid = String(raw?.sessionId || '').trim();
+        if (!sid || sid.startsWith('mcp_')) continue;
+        if (!sessionRegistry.has(sid)) {
+          registerSessionMeta({
+            sessionId: sid,
+            uiMode: raw?.mode || '',
+          });
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+function lookupSessionByAnySid(cleanSid) {
+  const s = String(cleanSid || '').trim();
+  if (!s) return null;
+  hydrateSessionRegistryFromDisk();
+  if (sessionRegistry.has(s)) return sessionRegistry.get(s);
+  const mapped = shortSidIndex.get(s);
+  if (mapped && sessionRegistry.has(mapped)) return sessionRegistry.get(mapped);
+  return null;
+}
+
+function getMcpLoopGuardHolder(task, mcpSessionId, resolvedSessionId = '') {
+  if (task) {
+    if (!task.loopGuard) task.loopGuard = createLoopGuardState();
+    return task;
+  }
+  const key = String(resolvedSessionId || mcpSessionId || 'standalone').trim() || 'standalone';
+  const now = Date.now();
+  if (mcpSessionLoopGuards.size > 200) {
+    for (const [k, v] of mcpSessionLoopGuards) {
+      if (now - v.updatedAt > 30 * 60 * 1000) mcpSessionLoopGuards.delete(k);
+    }
+  }
+  let holder = mcpSessionLoopGuards.get(key);
+  if (!holder) {
+    holder = { loopGuard: createLoopGuardState(), updatedAt: now };
+    mcpSessionLoopGuards.set(key, holder);
+  } else {
+    holder.updatedAt = now;
+  }
+  return holder;
+}
 
 function getActiveMainWebTasks() {
   return [...webTasks.values()].filter(
@@ -3711,47 +3640,97 @@ function resolveTargetTaskForMcpCall({ mcpSessionId = '', sid = '', args = {} })
   const active = getActiveMainWebTasks();
   const cleanSid = String(sid || args?.sid || args?._sid || '').trim();
 
-  // Layer 1: Explicit sid match (active first, then recent tasks)
+  // Layer 1: Explicit sid match (active main/subagent -> recent non-cancelled -> recent cancelled -> persisted sessionRegistry)
   if (cleanSid) {
     const activeHit = active.find(
       (t) => t.shortSid === cleanSid || t.sessionId === cleanSid || t.requestId === cleanSid
     );
     if (activeHit) {
       recordMcpSessionBinding(mcpSessionId, activeHit.sessionId);
-      return { task: activeHit, matchedBy: 'sid' };
+      return { task: activeHit, resolvedSessionId: activeHit.sessionId, matchedBy: 'sid' };
     }
-    const recentHit = [...webTasks.values()]
-      .filter((t) => !t.isSubagent && (t.shortSid === cleanSid || t.sessionId === cleanSid))
-      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-    if (recentHit) {
-      recordMcpSessionBinding(mcpSessionId, recentHit.sessionId);
-      return { task: recentHit, matchedBy: 'sid_recent' };
+    const activeSubHit = [...webTasks.values()].find(
+      (t) =>
+        t.isSubagent &&
+        (t.status === 'queued' || t.status === 'dispatched' || t.status === 'streaming') &&
+        (t.shortSid === cleanSid || t.sessionId === cleanSid || t.requestId === cleanSid)
+    );
+    if (activeSubHit) {
+      return { task: activeSubHit, resolvedSessionId: activeSubHit.sessionId, matchedBy: 'sid_subagent' };
+    }
+    const matchingTasks = [...webTasks.values()]
+      .filter((t) => !t.isSubagent && (t.shortSid === cleanSid || t.sessionId === cleanSid || t.requestId === cleanSid))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const recentLiveOrCompleted = matchingTasks.find((t) => t.status !== 'cancelled');
+    if (recentLiveOrCompleted) {
+      recordMcpSessionBinding(mcpSessionId, recentLiveOrCompleted.sessionId);
+      return {
+        task: recentLiveOrCompleted,
+        resolvedSessionId: recentLiveOrCompleted.sessionId,
+        matchedBy: 'sid_recent',
+      };
+    }
+    const recentCancelled = matchingTasks.find((t) => t.status === 'cancelled');
+    if (recentCancelled) {
+      recordMcpSessionBinding(mcpSessionId, recentCancelled.sessionId);
+      return {
+        task: null,
+        resolvedSessionId: recentCancelled.sessionId,
+        resolvedSession: sessionRegistry.get(recentCancelled.sessionId) || null,
+        matchedBy: 'sid_cancelled',
+        wasCancelled: true,
+      };
+    }
+    const regHit = lookupSessionByAnySid(cleanSid);
+    if (regHit) {
+      recordMcpSessionBinding(mcpSessionId, regHit.sessionId);
+      return {
+        task: null,
+        resolvedSessionId: regHit.sessionId,
+        resolvedSession: regHit,
+        matchedBy: 'sid_registry',
+      };
+    }
+    // 明确提供了未知 sid 且存在其它活跃会话时，绝不误路由到其它标签页
+    if (active.length > 0) {
+      return { task: null, resolvedSessionId: '', matchedBy: 'sid_unknown' };
     }
   }
 
-  // Layer 2: Single active task (deterministic, zero-friction for 90%+ daily usage)
+  // Layer 2: Dedicated Mcp-Session-Id binding (checked BEFORE single_active so late calls from an old chat never hijack a newly started tab!)
+  if (mcpSessionId && mcpSessionBindings.has(mcpSessionId)) {
+    const bound = mcpSessionBindings.get(mcpSessionId);
+    if (bound && !bound.shared && bound.zeroGSid) {
+      const hit = active.find((t) => t.sessionId === bound.zeroGSid);
+      if (hit) {
+        return { task: hit, resolvedSessionId: hit.sessionId, matchedBy: 'mcp_session_cache' };
+      }
+      // 该 Mcp-Session-Id 此前专属绑定在会话 A，如今活跃的是另一个会话 B -> 留在会话 A 语义下执行，严禁跨页签串话
+      if (active.length > 0 && active.every((t) => t.sessionId !== bound.zeroGSid)) {
+        return {
+          task: null,
+          resolvedSessionId: bound.zeroGSid,
+          resolvedSession: sessionRegistry.get(bound.zeroGSid) || null,
+          matchedBy: 'mcp_session_bound_idle',
+        };
+      }
+    }
+  }
+
+  // Layer 3: Single active task (deterministic, zero-friction for 90%+ daily usage)
   if (active.length === 1) {
     recordMcpSessionBinding(mcpSessionId, active[0].sessionId);
-    return { task: active[0], matchedBy: 'single_active' };
+    return { task: active[0], resolvedSessionId: active[0].sessionId, matchedBy: 'single_active' };
   }
 
-  // Layer 3: Workspace cwd / path prefix match across concurrent active tasks
+  // Layer 4: Workspace cwd / path prefix match across concurrent active tasks
   if (active.length > 1) {
     const rawCandidate = String(args?.cwd || args?.path || args?.Path || '').trim();
     if (rawCandidate && path.isAbsolute(rawCandidate)) {
       const pathMatches = active.filter((t) => t.cwd && isPathInsideDir(rawCandidate, t.cwd));
       if (pathMatches.length === 1) {
         recordMcpSessionBinding(mcpSessionId, pathMatches[0].sessionId);
-        return { task: pathMatches[0], matchedBy: 'cwd_prefix' };
-      }
-    }
-
-    // Layer 4: Learned dedicated Mcp-Session-Id binding
-    if (mcpSessionId && mcpSessionBindings.has(mcpSessionId)) {
-      const bound = mcpSessionBindings.get(mcpSessionId);
-      if (bound && !bound.shared) {
-        const hit = active.find((t) => t.sessionId === bound.zeroGSid);
-        if (hit) return { task: hit, matchedBy: 'mcp_session_cache' };
+        return { task: pathMatches[0], resolvedSessionId: pathMatches[0].sessionId, matchedBy: 'cwd_prefix' };
       }
     }
 
@@ -3760,8 +3739,8 @@ function resolveTargetTaskForMcpCall({ mcpSessionId = '', sid = '', args = {} })
     return { task: null, conflict: true, activeSids };
   }
 
-  // Standalone browser mode (0 active VS Code tasks): execute directly against default workspace
-  return { task: null, matchedBy: 'standalone' };
+  // Layer 5: Standalone browser mode (0 active VS Code tasks)
+  return { task: null, resolvedSessionId: '', matchedBy: 'standalone' };
 }
 
 async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args }) {
@@ -3782,8 +3761,40 @@ async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args })
   }
 
   const task = resolution.task;
-  const workCwd = task?.cwd || state.cwd || DEFAULT_CWD;
-  const uiMode = task?.uiMode || 'accept-edits';
+  const resolvedMeta = resolution.resolvedSession || (resolution.resolvedSessionId ? sessionRegistry.get(resolution.resolvedSessionId) : null);
+  const workCwd = task?.cwd || resolvedMeta?.cwd || state.cwd || DEFAULT_CWD;
+  const uiMode = task?.uiMode || resolvedMeta?.uiMode || 'accept-edits';
+  const effectiveSessionId =
+    task?.sessionId || resolution.resolvedSessionId || (mcpSessionId ? `mcp_${mcpSessionId}` : 'default');
+  const boundShortSid =
+    task?.shortSid ||
+    resolvedMeta?.shortSid ||
+    (effectiveSessionId && !effectiveSessionId.startsWith('mcp_') && effectiveSessionId !== 'default'
+      ? shortSidOf(effectiveSessionId)
+      : '');
+  const sessionBinding = {
+    bound: Boolean(task || (resolution.resolvedSessionId && !String(resolution.resolvedSessionId).startsWith('mcp_'))),
+    sessionId: effectiveSessionId,
+    shortSid: boundShortSid,
+    requestId: task?.requestId || resolvedMeta?.lastRequestId || '',
+    webChatUrl: task?.webChatUrl || resolvedMeta?.webChatUrl || '',
+    matchedBy: resolution.matchedBy || 'standalone',
+    taskStatus: task?.status || (resolution.wasCancelled ? 'cancelled' : ''),
+    ...(mcpSessionId ? { mcpSessionId } : {}),
+  };
+
+  // 若用户在 IDE 中已明确取消该轮任务，拦截延迟到达的写入/命令工具，防止后台网页残余调用修改工作区
+  const MUTATING_TOOLS = new Set(['edit_file', 'write_file', 'delete_file', 'run_command']);
+  if (resolution.wasCancelled && MUTATING_TOOLS.has(toolName)) {
+    log(`[WebMCP] 拦截已取消会话的延迟写操作 tool=${toolName} sid=${boundShortSid || effectiveSessionId}`);
+    return {
+      ok: false,
+      isError: true,
+      text: `会话 ${boundShortSid || effectiveSessionId} 的当前轮次已在 VS Code 中被用户取消，已阻止延迟到达的 ${toolName} 写入/执行操作。`,
+    };
+  }
+
+  const guardHolder = getMcpLoopGuardHolder(task, mcpSessionId, effectiveSessionId);
   const toolId = `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const initialTitle = summarizeInitialToolTitle(toolName, safeArgs);
 
@@ -3810,15 +3821,33 @@ async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args })
   }
 
   log(
-    `[WebMCP] 收到远程 MCP 工具调用 tool=${toolName} match=${resolution.matchedBy} task=${task?.requestId || 'standalone'} sid=${task?.shortSid || '-'}`
+    `[WebMCP] 收到远程 MCP 工具调用 tool=${toolName} match=${resolution.matchedBy} task=${task?.requestId || 'unbound'} sid=${boundShortSid || '-'} session=${effectiveSessionId.slice(0, 14)}`
   );
 
   try {
+    // Harness 防重复守卫：拦截同一会话内对完全相同 get_context / ws_info 的重复轰炸（避免 10+ 次无效重复调用）
+    const dupCheck = checkDuplicateMcpContextCall(guardHolder, toolName, safeArgs);
+    if (dupCheck.blocked) {
+      log(`[WebMCP Harness] 拦截重复上下文调用 tool=${toolName} count=${dupCheck.count} sig=${dupCheck.sig}`);
+      reportProgress({ status: 'completed', title: `${initialTitle} (已缓存防重)` });
+      if (task && !task.isSubagent) {
+        appendSessionEvent(task.sessionId, 'loop_guard', {
+          requestId: task.requestId,
+          tool: toolName,
+          code: 'DUPLICATE_CONTEXT_CALL',
+          count: dupCheck.count,
+        });
+      }
+      return { ok: true, isError: false, text: dupCheck.message };
+    }
+
     const execContext = {
       parentTask: task || null,
+      sessionId: effectiveSessionId,
+      sessionBinding,
       protocolOpts: task?.protocolOpts || {},
       uiMode,
-      isSubagent: false,
+      isSubagent: Boolean(task?.isSubagent),
       readOnly: Boolean(task?.readOnly),
       isRemoteMcp: true,
       isCancelled: () => Boolean(task && task.status === 'cancelled'),
@@ -3923,7 +3952,53 @@ async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args })
       });
     }
 
-    const sanitizedText = sanitizeToolOutputForWeb(String(res.output || '')).slice(0, 24000);
+    let sanitizedText = sanitizeToolOutputForWeb(String(res.output || '')).slice(0, 22500);
+    const harnessExtras = [];
+
+    // Harness 1: Break-Loop 熔断检测（连续 edit/工具报错或空转只读循环时注入止损指令）
+    const loopGuardRes = evaluateBatchLoopGuard(guardHolder, [res]);
+    if (loopGuardRes.triggered && loopGuardRes.directive) {
+      harnessExtras.push(loopGuardRes.directive);
+      if (task && !task.isSubagent) {
+        appendSessionEvent(task.sessionId, 'loop_guard', {
+          requestId: task.requestId,
+          tool: toolName,
+          code: loopGuardRes.code,
+          reason: loopGuardRes.reason,
+        });
+      }
+    }
+
+    // Harness 2: 运行中 ⚡ Steer 实时纠偏注入（无需等到本轮结束，在当前 MCP 工具返回值中即刻触达模型）
+    if (task && !task.isSubagent && Array.isArray(task.steerQueue) && task.steerQueue.length > 0) {
+      const steerRes = drainSteerBlock(task);
+      if (steerRes.count > 0 && steerRes.block) {
+        harnessExtras.push(steerRes.block);
+        appendSessionEvent(task.sessionId, 'steer_injected', {
+          requestId: task.requestId,
+          via: 'mcp_tool_result',
+          tool: toolName,
+          count: steerRes.count,
+        });
+        log(`[WebMCP Harness] 已将 ${steerRes.count} 条运行中 Steer 指令随 ${toolName} 结果实时注入模型`);
+      }
+    }
+
+    // 任务模式下无需人工上下文水位上限/压缩提醒；仅记录任务步骤统计供 get_context(task) 参考
+    if (task && !task.isSubagent && task.sessionId) {
+      try {
+        bumpContextBudget(task.sessionId, {
+          stepDelta: 1,
+          charsDelta: sanitizedText.length,
+          mode: uiMode,
+        });
+      } catch (_) {}
+    }
+
+    if (harnessExtras.length) {
+      sanitizedText = `${sanitizedText}\n\n---\n${harnessExtras.join('\n\n')}`.slice(0, 24000);
+    }
+
     return {
       ok: Boolean(res.ok),
       isError: !res.ok,
@@ -4011,11 +4086,6 @@ const server = http.createServer(async (req, res) => {
       const js = fs.readFileSync(scriptPath, 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
       return res.end(js);
-    }
-
-    if (req.method === 'GET' && pathname === '/protocol') {
-      const qCwd = parsedUrl.searchParams.get('cwd') || state.cwd || DEFAULT_CWD;
-      return sendJson(res, 200, { ok: true, protocol: buildSystemToolProtocol(qCwd) });
     }
 
     // 1. 通用状态查询
@@ -4166,6 +4236,7 @@ const server = http.createServer(async (req, res) => {
               step: task.step,
               retryAttempt: task.retryAttempt || 0,
               sessionId: task.sessionId || task.requestId,
+              shortSid: task.shortSid || shortSidOf(task.sessionId || task.requestId),
               action: 'send',
               prompt: task.currentStepPrompt,
               images: task.step === 0 && Array.isArray(task.images) && task.images.length ? task.images : [],
@@ -4173,7 +4244,8 @@ const server = http.createServer(async (req, res) => {
               webChatUrl: dispatchNewChat ? '' : task.webChatUrl || '',
               webCursor: dispatchNewChat ? null : task.webCursor || null,
               webModel: task.webModel || '',
-              webEffort: task.webEffort || '',
+              webEffort: task.webTaskMode !== false ? '' : task.webEffort || '',
+              webTaskMode: task.webTaskMode !== false,
               autoCloseTab: task.autoCloseTab !== false,
             };
             log(
@@ -4199,9 +4271,14 @@ const server = http.createServer(async (req, res) => {
       for (const t of webTasks.values()) {
         if (t.status === 'dispatched' || t.status === 'streaming') {
           const inFlight = (t.mcpInFlight || 0) > 0;
-          const holdUntil = t.lastMcpActivityAt ? t.lastMcpActivityAt + 12000 : 0;
+          const holdUntil = t.lastMcpActivityAt ? t.lastMcpActivityAt + 15000 : 0;
           if (inFlight || holdUntil > now) {
-            mcpBusyMap[t.requestId] = { inFlight, holdUntil, toolCount: t.mcpCallCount || 0 };
+            mcpBusyMap[t.requestId] = {
+              inFlight,
+              holdUntil,
+              toolCount: t.mcpCallCount || 0,
+              sessionId: t.sessionId || '',
+            };
           }
         }
       }
@@ -4318,6 +4395,7 @@ const server = http.createServer(async (req, res) => {
             /^https:\/\/gemini\.google\.com\/app\/[a-zA-Z0-9_-]+/i.test(body.webChatUrl)
           ) {
             task.webChatUrl = body.webChatUrl;
+            registerSessionMeta({ sessionId: task.sessionId, shortSid: task.shortSid, webChatUrl: body.webChatUrl });
           }
           return sendJson(res, 200, { ok: true });
         }
@@ -4335,6 +4413,7 @@ const server = http.createServer(async (req, res) => {
           /^https:\/\/gemini\.google\.com\/app\/[a-zA-Z0-9_-]+/i.test(body.webChatUrl)
         ) {
           task.webChatUrl = body.webChatUrl;
+          registerSessionMeta({ sessionId: task.sessionId, shortSid: task.shortSid, webChatUrl: body.webChatUrl });
         }
         if (typeof body.text === 'string') {
           if (body.text && body.text !== task.currentStepText) {
@@ -4347,7 +4426,7 @@ const server = http.createServer(async (req, res) => {
             trimmedText &&
             !isCannedRefusalReply(trimmedText) &&
             !isTransientErrorReply(trimmedText) &&
-            (body.text.length >= (task.bestStepText || '').length || Boolean(parseToolCallsFromMarkdown(body.text)))
+            body.text.length >= (task.bestStepText || '').length
           ) {
             task.bestStepText = body.text;
           }
@@ -4357,7 +4436,7 @@ const server = http.createServer(async (req, res) => {
           if (
             !isCannedRefusalReply(streamCand) &&
             !isTransientErrorReply(streamCand) &&
-            (streamCand.length >= (task.bestStepText || '').length || Boolean(parseToolCallsFromMarkdown(streamCand)))
+            streamCand.length >= (task.bestStepText || '').length
           ) {
             task.bestStepText = streamCand;
           }
@@ -4408,7 +4487,7 @@ const server = http.createServer(async (req, res) => {
         if (body.status === 'completed') {
           // 防误判完成：原生 MCP 工具正在执行或刚返回结果（Gemini 正准备继续输出）时，通知扩展继续等待
           const mcpInFlight = (task.mcpInFlight || 0) > 0;
-          const mcpJustFinished = Boolean(task.lastMcpActivityAt && Date.now() - task.lastMcpActivityAt < 4000);
+          const mcpJustFinished = Boolean(task.lastMcpActivityAt && Date.now() - task.lastMcpActivityAt < 6500);
           if (task.toolTransport === 'mcp' && (mcpInFlight || mcpJustFinished)) {
             task.status = 'streaming';
             task.lastProgressAt = Date.now();
@@ -4417,7 +4496,7 @@ const server = http.createServer(async (req, res) => {
               ok: true,
               holdForMcp: true,
               mcpInFlight,
-              mcpHoldUntil: Date.now() + 12000,
+              mcpHoldUntil: Date.now() + 15000,
             });
           }
           let stepReply = task.currentStepText || '';
@@ -4434,61 +4513,14 @@ const server = http.createServer(async (req, res) => {
           });
 
           const rawIsRefusalOrErr = isCannedRefusalReply(stepReply) || isTransientErrorReply(stepReply);
-          const rawIsTruncatedTools = task.serverReAct && !task.forcedFinal && isTruncatedToolCallReply(stepReply);
-          let rescuedPartialCall = null;
-
-          if ((rawIsRefusalOrErr || rawIsTruncatedTools) && (task.bestStepText || rawIsTruncatedTools)) {
-            const candidate = rawIsTruncatedTools ? stepReply : task.bestStepText;
-            const rescuedCall = !task.forcedFinal && candidate ? parseToolCallsFromMarkdown(candidate) : null;
-            const partialCall =
-              !rescuedCall && !task.forcedFinal && candidate
-                ? extractCompleteReadOnlyToolsFromTruncatedStream(candidate)
-                : null;
-            if (rescuedCall) {
-              log(`[WebBrain] 从网页后置异常/拦截前抢救出已流式生成的完整工具调用块: requestId=${task.requestId} step=${task.step + 1}`);
-              stepReply = candidate;
-              task.currentStepText = candidate;
-              task.text = task.accumulatedPrefixText + candidate;
-            } else if (partialCall) {
-              log(
-                `[WebBrain] 从被拦截截断的工具流中抢救出 ${partialCall.specs.length} 个完整只读工具: requestId=${task.requestId} step=${task.step + 1}`
-              );
-              rescuedPartialCall = partialCall;
-              task.partialRescueNotice = true;
-              stepReply = partialCall.normalizedMarkdown;
-              task.currentStepText = partialCall.normalizedMarkdown;
-              task.text = task.accumulatedPrefixText + partialCall.normalizedMarkdown;
-            } else if (rawIsRefusalOrErr && candidate && isCompleteLongAnswerForRescue(candidate)) {
+          if (rawIsRefusalOrErr && task.bestStepText) {
+            const candidate = task.bestStepText;
+            if (isCompleteLongAnswerForRescue(candidate)) {
               log(`[WebBrain] 从网页后置异常/拦截前抢救出已流式生成的完整长回答: requestId=${task.requestId} step=${task.step + 1}`);
               stepReply = candidate;
               task.currentStepText = candidate;
               task.text = task.accumulatedPrefixText + candidate;
-            } else if (rawIsRefusalOrErr && candidate) {
-              log(
-                `[WebBrain] 丢弃拦截前不完整的流式残留 (len=${candidate.length})，交由拒答自动续跑恢复: requestId=${task.requestId} step=${task.step + 1}`
-              );
             }
-          }
-
-          const allowReactFallback = task.serverReAct && !task.forcedFinal && (task.toolTransport !== 'mcp' || (task.mcpCallCount || 0) === 0);
-          const parsedCall =
-            rescuedPartialCall || (allowReactFallback ? parseToolCallsFromMarkdown(stepReply) : null);
-          if (parsedCall) {
-            task.refusalRetries = 0;
-            task.transientErrorRetries = 0;
-            task.falseLimitRetries = 0;
-            // 先立即回包给浏览器，工具在后台执行；工具耗时长时不会把浏览器的上报请求挂住
-            task.status = 'streaming';
-            task.runningTools = true;
-            task.updatedAt = Date.now();
-            sendJson(res, 200, { ok: true, continuingReAct: true });
-            runReActToolStep(task, parsedCall).catch((err) => {
-              task.runningTools = false;
-              task.error = `本地工具执行异常: ${err.message}`;
-              task.status = 'error';
-              log(`[WebBrain ReAct] 工具执行异常 requestId=${task.requestId}: ${err.message}`);
-            });
-            return;
           }
 
           const isEmptyReply = !stepReply.trim();
@@ -4503,23 +4535,8 @@ const server = http.createServer(async (req, res) => {
             task.currentStepText = '';
             task.bestStepText = '';
             task.text = task.accumulatedPrefixText.replace(/\n\n$/, '');
-            if (task.transientErrorRetries === 1) {
-              if (task.step === 0 && !task.webChatUrl) {
-                // 首步且尚未生成会话 URL：保留原 currentStepPrompt 重发
-              } else if (task.serverReAct) {
-                task.currentStepPrompt =
-                  '刚才网页端返回了临时系统错误，请重新处理上一条消息并继续：还需查证请输出 ```json:local-tool 代码块，信息完备请直接给出结论。';
-              } else {
-                task.currentStepPrompt = '刚才网页端返回了临时系统错误，请重新回答我上一条消息。';
-              }
-            } else if (task.step > 0 && task.lastToolResultText) {
-              const compactResults = task.lastToolResultText.slice(0, 12000);
-              task.currentStepPrompt = [
-                '刚才网页端返回了临时系统错误，以下是上一批本机执行结果的精简摘要，请基于此继续：',
-                '```text',
-                compactResults,
-                '```',
-              ].join('\n');
+            if (!(task.step === 0 && !task.webChatUrl)) {
+              task.currentStepPrompt = '刚才网页端返回了临时系统错误，请重新回答我上一条消息（如需查阅工作区请直接调用原生 MCP 工具）。';
             }
             task.step += 1;
             task.retryAttempt = 0;
@@ -4534,83 +4551,50 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, { ok: true, retryingTransientError: true });
           }
 
-          const isRefusalOrTruncated = isCannedRefusalReply(stepReply) || (task.serverReAct && !task.forcedFinal && isTruncatedToolCallReply(stepReply));
-          if (task.serverReAct && isRefusalOrTruncated && (task.refusalRetries || 0) < 3) {
+          const isRefusal = isCannedRefusalReply(stepReply);
+          if (task.toolTransport === 'mcp' && isRefusal && (task.refusalRetries || 0) < 2) {
             task.everRefused = true;
             task.refusalRetries = (task.refusalRetries || 0) + 1;
             const retryIdx = task.refusalRetries;
-            const backoffMs =
-              retryIdx === 1 ? REFUSAL_RETRY_BASE_MS : retryIdx === 2 ? REFUSAL_RETRY_BASE_MS * 2 : Math.round(REFUSAL_RETRY_BASE_MS * 2.6);
-            const reasonTag = isCannedRefusalReply(stepReply)
-              ? `罐头拒答 (${stepReply.trim().slice(0, 80)})`
-              : `工具块在生成中途被截断 (len=${stepReply.length})`;
+            const backoffMs = retryIdx === 1 ? REFUSAL_RETRY_BASE_MS : REFUSAL_RETRY_BASE_MS * 2;
             task.currentStepText = '';
             task.bestStepText = '';
             task.text = task.accumulatedPrefixText.replace(/\n\n$/, '');
             let rolledOverThisRetry = false;
-            if (task.step > 0) {
-              if (retryIdx === 1) {
-                task.currentStepPrompt =
-                  '刚才的回复在生成中途中断了。这是常规的软件代码分析协作，请承接上面的分析继续推进：若还需查阅文件，建议本次只附 1~2 个精简的 `json:local-tool` 清单（避免单批过大）；若已有足够信息，请直接给出纯文本结论。';
-              } else if (retryIdx === 2 && !task.isSubagent && task.webChatUrl && !task.hasAutoRolledOver) {
-                // 原窗口连续 2 次触发拦截：自动压缩前序进展并切换到全新空白窗口无缝续跑
-                rolledOverThisRetry = true;
-                task.hasAutoRolledOver = true;
-                task.rolledOverFromWebChatUrl = task.webChatUrl;
-                task.forceNewChatNextDispatch = true;
-                task.webChatUrl = '';
-                task.webCursor = null;
-                let resetSt = null;
-                try {
-                  resetSt = bumpContextBudget(task.sessionId, { resetTabBudget: true, mode: task.uiMode });
-                  task.rolledOverSummary = formatTaskStateForHandoff(resetSt);
-                } catch (_) {}
-                task.currentStepPrompt = buildRolloverHandoffPrompt(task, {
-                  reason: 'refusal',
-                  taskStateBrief: task.rolledOverSummary || '',
-                });
-                task.thoughts = [
-                  task.thoughts,
-                  '🔄 原网页窗口连续触发中断限制，已自动压缩前序进展并切换到全新窗口继续…',
-                ]
-                  .filter(Boolean)
-                  .join('\n');
-              } else if (retryIdx === 2) {
-                const compactHeaders = task.lastToolResultText
-                  ? buildSanitizedRetrySummary(task.lastToolResultText, 2200, true)
-                  : '';
-                task.currentStepPrompt = compactHeaders
-                  ? [
-                      '上述补充资料较长，以下仅保留关键条目与路径。请仅输出纯文本结论（如确需补充细节，本次最多附 1 个精简的 `json:local-tool` 清单）：',
-                      '```text',
-                      compactHeaders,
-                      '```',
-                    ].join('\n')
-                  : '请仅输出纯文本结论（如确需补充细节，本次最多附 1 个精简的 `json:local-tool` 清单）。';
-              } else {
-                // 第 3 级纯文本保底：不再要求输出 json:local-tool，让模型把当前已分析出的成果完整落盘
-                task.forcedFinal = true;
-                task.currentStepPrompt =
-                  '请先不要再输出 `json:local-tool` 代码块。请直接用纯文本输出你基于已读取代码完成的阶段性审查结论与修改建议，并列出尚未查阅的剩余文件/行号清单，方便后续在压缩新窗口中继续。';
-              }
+            if (retryIdx === 2 && !task.isSubagent && task.webChatUrl && !task.hasAutoRolledOver) {
+              rolledOverThisRetry = true;
+              task.hasAutoRolledOver = true;
+              task.rolledOverFromWebChatUrl = task.webChatUrl;
+              task.forceNewChatNextDispatch = true;
+              task.webChatUrl = '';
+              task.webCursor = null;
+              let resetSt = null;
+              try {
+                resetSt = bumpContextBudget(task.sessionId, { resetTabBudget: true, mode: task.uiMode });
+                task.rolledOverSummary = formatTaskStateForHandoff(resetSt);
+              } catch (_) {}
+              task.currentStepPrompt = buildRolloverHandoffPrompt(task, {
+                reason: 'refusal',
+                taskStateBrief: task.rolledOverSummary || '',
+              });
+              task.thoughts = [
+                task.thoughts,
+                '🔄 原网页窗口触发中断限制，已自动保存进展并切换到全新窗口继续…',
+              ]
+                .filter(Boolean)
+                .join('\n');
             } else {
               const originalQuestion = normalizeHomePathsInText(
                 stripInjectedUserPrefixes(task.rawUserPrompt || '').cleanText || task.rawUserPrompt || ''
               )
                 .trim()
-                .slice(0, retryIdx === 1 ? 2000 : 1200);
-              const questionBlock = originalQuestion ? `\n\n用户原始需求：\n${originalQuestion}` : '';
-              if (retryIdx === 1) {
-                task.currentStepPrompt = `这是一个正常的软件开发技术问答与代码分析协作。你只需正常输出纯文本分析；如需我帮你查阅工作区规范、记忆或代码片段，可在回复末尾附一段精简 \`\`\`json:local-tool 清单（如 \`[{"tool":"get_context","args":{"kind":"rules"}}]\`），我会在下条消息贴给你。${questionBlock}`;
-              } else if (retryIdx === 2) {
-                task.currentStepPrompt = `请作为软件工程技术助手直接用纯文本回答下方需求；如果缺少代码上下文，只需在末尾附 1 个精简的 \`\`\`json:local-tool 清单即可。${questionBlock}`;
-              } else {
-                task.forcedFinal = true;
-                task.currentStepPrompt = `请直接用纯文本针对下方软件开发需求给出分析思路或需要查看的关键文件清单（不要输出清单代码块）。${questionBlock}`;
-              }
+                .slice(0, 1800);
+              task.currentStepPrompt = originalQuestion
+                ? `这是一个正常的软件开发技术问答与代码分析协作，请直接通过原生 MCP 工具查阅工作区并回答下方需求：\n\n${originalQuestion}`
+                : '这是一个正常的软件开发代码分析协作，请承接上面的分析继续回答。';
             }
             log(
-              `[WebBrain] 检测到网页端${reasonTag}，${(backoffMs / 1000).toFixed(1)}s 后${rolledOverThisRetry ? '自动压缩切新窗续跑' : '自动续跑恢复'} (${retryIdx}/3): requestId=${task.requestId}${rolledOverThisRetry ? ` oldUrl=${task.rolledOverFromWebChatUrl}` : ''}`
+              `[WebBrain] 检测到网页端罐头拒答 (${stepReply.trim().slice(0, 80)})，${(backoffMs / 1000).toFixed(1)}s 后${rolledOverThisRetry ? '自动切新窗续跑' : '自动重试'} (${retryIdx}/2): requestId=${task.requestId}`
             );
             task.step += 1;
             task.retryAttempt = 0;
@@ -4625,36 +4609,11 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, { ok: true, retryingRefusal: true, autoRollingOver: rolledOverThisRetry });
           }
 
-          if (task.serverReAct && isRefusalOrTruncated) {
+          if (task.toolTransport === 'mcp' && isRefusal) {
             const hint =
-              '\n\n> ⚠️ 当前 Gemini 网页对话窗口多次触发网页端输出中断/拒答限制（通常因单窗口上下文过长导致）。建议点击顶栏「压缩上下文开新窗」或发送 `/compact` 切到新窗口后继续，上下文会自动无损交接。';
+              '\n\n> ⚠️ 当前 Gemini 网页对话窗口多次触发网页端输出中断/拒答限制，建议发送 `/new` 开启新任务后重试。';
             task.currentStepText = (stepReply || '').trim() + hint;
             task.text = task.accumulatedPrefixText + task.currentStepText;
-          }
-
-          if (
-            task.serverReAct &&
-            task.maxSteps === 0 &&
-            FALSE_LIMIT_RE.test(stepReply) &&
-            (task.falseLimitRetries || 0) < 3
-          ) {
-            task.falseLimitRetries = (task.falseLimitRetries || 0) + 1;
-            log(`[WebBrain] 检测到模型误报工具上限，自动发起新回合续跑 (${task.falseLimitRetries}/3): requestId=${task.requestId}`);
-            task.accumulatedPrefixText = task.text + '\n\n';
-            task.currentStepText = '';
-            task.bestStepText = '';
-            task.step += 1;
-            task.retryAttempt = 0;
-            task.ackAt = 0;
-            task.sentAt = 0;
-            task.activelyGenerating = false;
-            task.currentStepPrompt =
-              '当前已是新回合，请继续完成刚才列出的剩余步骤：如需查证或修改请附 ```json:local-tool 请求块，若全部核验完毕请直接给出最终总结。';
-            task.status = 'queued';
-            task.dispatched = false;
-            task.lastProgressAt = Date.now();
-            task.updatedAt = Date.now();
-            return sendJson(res, 200, { ok: true, retryingFalseLimit: true });
           }
 
           if (!task.isSubagent && stepReply) {
@@ -4684,7 +4643,7 @@ const server = http.createServer(async (req, res) => {
               task.activelyGenerating = false;
               task.currentStepPrompt =
                 steerRes.block +
-                '\n\n请立即按上述用户中途补充/纠偏指令继续处理：如需查证或修改请附 ```json:local-tool 请求块，否则请直接给出更新后的回复。';
+                '\n\n请立即按上述用户中途补充/纠偏指令继续处理：如需查证或修改请直接调用原生 MCP 工作区工具，否则请直接给出更新后的回复。';
               task.status = 'queued';
               task.dispatched = false;
               task.lastProgressAt = Date.now();
@@ -4725,11 +4684,12 @@ const server = http.createServer(async (req, res) => {
         action: 'set_model',
         sessionId: body.sessionId ? String(body.sessionId) : '',
         webModel: webModelState.desiredModel,
-        webEffort: webModelState.desiredEffort,
+        webEffort: '',
+        webTaskMode: true,
         discover: Boolean(body.discover),
       });
       log(
-        `[WebBrain] 请求切换网页端模型/档位: model="${webModelState.desiredModel}" effort="${webModelState.desiredEffort}"`
+        `[WebBrain] 请求切换网页端模型(任务模式): model="${webModelState.desiredModel}" discover=${Boolean(body.discover)}`
       );
       return sendJson(res, 200, { ok: true, webModelState });
     }
@@ -4750,6 +4710,7 @@ const server = http.createServer(async (req, res) => {
             action: 'set_model',
             webModel: '',
             webEffort: '',
+            webTaskMode: true,
             discover: true,
           },
           16000
@@ -4774,15 +4735,18 @@ const server = http.createServer(async (req, res) => {
       const taskCwd = body.cwd || state.cwd || DEFAULT_CWD;
       const uiMode = normalizeUiMode(body.uiMode);
       const modePolicy = getModePolicy(uiMode);
-      const serverReAct = body.agentMode !== false;
-      const requestedTransport = String(body.webMcpTransport || mcpRelay.getToolTransport() || 'auto').trim().toLowerCase();
-      const useNativeMcp =
-        serverReAct &&
-        requestedTransport !== 'react' &&
-        mcpRelay.isOnline();
-      const toolTransport = useNativeMcp ? 'mcp' : 'react';
-      const alreadyHasProtocol = /### 工作区资料协作说明|### 本地协作约定|### 本地开发工作区工具说明|\[System Tool Protocol\]|\[ZeroG Workspace:/.test(rawPrompt);
-      const injectProtocol = body.injectProtocol !== false && serverReAct && !alreadyHasProtocol;
+      const wantAgentTools = body.agentMode !== false;
+      if (wantAgentTools && !mcpRelay.isOnline()) {
+        return sendJson(res, 503, {
+          ok: false,
+          error:
+            'Web MCP 隧道未连接：当前已精简为纯原生 MCP 模式，请先在 VS Code 中执行 /webmcp 开启并连接 Web MCP 隧道后再使用网页端模型。',
+        });
+      }
+      const useNativeMcp = wantAgentTools;
+      const toolTransport = useNativeMcp ? 'mcp' : 'none';
+      const alreadyHasProtocol = /\[ZeroG Workspace:/.test(rawPrompt);
+      const injectProtocol = body.injectProtocol !== false && useNativeMcp && !alreadyHasProtocol;
       const protocolOpts = {
         skillDirs: Array.isArray(body.skillDirs) ? body.skillDirs : undefined,
         rulesDir: typeof body.rulesDir === 'string' && body.rulesDir.trim() ? body.rulesDir.trim() : undefined,
@@ -4803,33 +4767,78 @@ const server = http.createServer(async (req, res) => {
 
       const researchHint = detectMultiModuleResearchHint(rawPrompt);
       let contextHints = '';
-      if (injectProtocol) {
+      let alwaysApplyRules = [];
+      let followUpHints = '';
+      if (useNativeMcp) {
         try {
           const cleanForRoute = stripInjectedUserPrefixes(rawPrompt).cleanText || rawPrompt;
           const rulesItems = listRuleEntries(taskCwd, protocolOpts).items;
+          const skillsItems = listSkillEntries(taskCwd, protocolOpts).items;
           const memoryItems = listMemoryEntries(taskCwd, protocolOpts).entries;
-          contextHints = buildContextHintsBlock({
-            rawPrompt: cleanForRoute,
-            rulesItems,
-            memoryItems,
-          });
+          alwaysApplyRules = selectAlwaysApplyRules(rulesItems, { maxItems: 12 });
+          if (injectProtocol) {
+            contextHints = buildContextHintsBlock({
+              rawPrompt: cleanForRoute,
+              rulesItems,
+              skillsItems,
+              memoryItems,
+              maxTotal: 4,
+            });
+          } else {
+            // 续轮提问若精准命中新技能/规则，给一条极简路径提示，避免漏用专业 Skill
+            const matched = matchContextEntries({
+              rawPrompt: cleanForRoute,
+              rulesItems,
+              skillsItems,
+              memoryItems,
+              maxRules: 1,
+              maxSkills: 2,
+              maxMemory: 0,
+              maxTotal: 2,
+              minScore: 5.5,
+            });
+            if (matched.merged.length) {
+              const tags = matched.merged.map(
+                ({ kindLabel, entry }) => `[${kindLabel}] ${entry.name ? `${entry.name} ` : ''}\`${entry.path}\``
+              );
+              followUpHints = `[可能命中的本地技能/规则: ${tags.join(' | ')}（按需 read_file 或 get_context 加载正文）]`;
+            }
+          }
         } catch {}
       }
+
       const modeChangeNotice =
         !injectProtocol && prevSessionMode && prevSessionMode !== uiMode
           ? buildModeChangeNotice(prevSessionMode, uiMode)
           : '';
+      const mcpFollowUpPrefix = [modeChangeNotice, followUpHints].filter(Boolean).join('\n');
+      let preservedTaskBrief = '';
+      if (useNativeMcp && injectProtocol && body.preserveTaskState) {
+        try {
+          preservedTaskBrief = formatTaskStateForHandoff(loadTaskState(targetSessionId, uiMode));
+        } catch (_) {}
+      }
       const firstPrompt = useNativeMcp
         ? injectProtocol
-          ? `${buildMcpSessionAnchor(taskCwd, shortSid, uiMode, { contextHints })}\n\n${rawPrompt}`
-          : modeChangeNotice
-            ? `[ZeroG Workspace: sid=${shortSid} | cwd=${toDisplayPath(taskCwd)} | mode=${uiMode}]\n${modeChangeNotice}\n---\n\n${rawPrompt}`
-            : rawPrompt
-        : injectProtocol
-          ? `${buildSystemToolProtocol(taskCwd, { ...protocolOpts, uiMode, researchHint, contextHints })}\n\n${rawPrompt}`
-          : modeChangeNotice
-            ? `${modeChangeNotice}\n\n${rawPrompt}`
-            : rawPrompt;
+          ? `${buildMcpSessionAnchor(taskCwd, shortSid, uiMode, {
+              alwaysApplyRules,
+              contextHints,
+              researchHint,
+              taskStateBrief: preservedTaskBrief,
+            })}\n\n${rawPrompt}`
+          : mcpFollowUpPrefix
+            ? `[ZeroG Workspace: sid=${shortSid} | cwd=${toDisplayPath(taskCwd)} | mode=${uiMode}]\n${mcpFollowUpPrefix}\n---\n\n${rawPrompt}`
+            : `[ZeroG Workspace: sid=${shortSid} | mode=${uiMode}]\n---\n\n${rawPrompt}`
+        : rawPrompt;
+
+      registerSessionMeta({
+        sessionId: targetSessionId,
+        shortSid,
+        cwd: taskCwd,
+        uiMode,
+        webChatUrl: newChat ? '' : String(body.webChatUrl || ''),
+        requestId,
+      });
 
       // 精确同步本地会话上下文预算：
       // - newChat 且 preserveTaskState（如 /compact 切新窗）仅清零当前窗口预算，保留长期 goal/plan/touchedFiles；
@@ -4878,6 +4887,7 @@ const server = http.createServer(async (req, res) => {
         sessionId: targetSessionId,
         shortSid,
         toolTransport,
+        webTaskMode: wantAgentTools,
         mcpInFlight: 0,
         mcpCallCount: 0,
         lastMcpActivityAt: 0,
@@ -4893,7 +4903,7 @@ const server = http.createServer(async (req, res) => {
         webChatUrl: newChat ? '' : String(body.webChatUrl || ''),
         webCursor: newChat ? null : body.webCursor || null,
         autoCloseTab: body.autoCloseTab !== false,
-        serverReAct,
+        serverReAct: false,
         maxSteps: rawMax > 0 ? rawMax : 0, // 0 表示无步数上限
         step: 0,
         images: Array.isArray(body.images)
@@ -4903,7 +4913,7 @@ const server = http.createServer(async (req, res) => {
               .map((im) => ({ name: im.name || 'image.png', mimeType: im.mimeType || 'image/png', data: im.data }))
           : null,
         webModel: body.webModel ? String(body.webModel).trim() : '',
-        webEffort: body.webEffort ? String(body.webEffort).trim().toLowerCase() : '',
+        webEffort: wantAgentTools ? '' : body.webEffort ? String(body.webEffort).trim().toLowerCase() : '',
         currentStepPrompt: firstPrompt,
         accumulatedPrefixText: '',
         currentStepText: '',
@@ -4984,12 +4994,12 @@ const server = http.createServer(async (req, res) => {
         proactiveRolledOver: Boolean(task.proactiveRolledOver),
         rolledOverFromWebChatUrl: task.rolledOverFromWebChatUrl || '',
         rolledOverSummary: task.rolledOverSummary || '',
-        contextBudget,
+        contextBudget: task.webTaskMode ? null : contextBudget,
         planEntries: Array.isArray(task.planEntries) ? task.planEntries : [],
         pendingApproval: task.pendingApproval || null,
         steerQueueCount: Array.isArray(task.steerQueue) ? task.steerQueue.length : 0,
         error: task.error,
-        toolTransport: task.toolTransport || 'react',
+        toolTransport: task.toolTransport || 'mcp',
         shortSid: task.shortSid || '',
         mcpInFlight: (task.mcpInFlight || 0) > 0,
         mcpCallCount: task.mcpCallCount || 0,
@@ -5214,50 +5224,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 8. 网页端正向直接调用本地执行 (/ask)：默认走 0 额度 LocalToolExecutor，可选走 agy
-    if (req.method === 'POST' && pathname === '/ask') {
-      const body = await readJsonBody(req);
-      const prompt = String(body.prompt || '').trim();
-      if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt 不能为空' });
-
-      const engine = body.engine || state.backend || 'local-tool';
-      const targetCwd = body.cwd || state.cwd || DEFAULT_CWD;
-
-      // 优先检查是否是 JSON 工具调用
-      const parsedCall = parseToolCallsFromMarkdown('```json:local-tool\n' + prompt + '\n```');
-      if (parsedCall && parsedCall.kind === 'json-tools') {
-        const executedTools = [];
-        const reply = await LocalToolExecutor.executeBatch(parsedCall.specs, targetCwd, (tp) => {
-          if (tp.status !== 'in_progress') executedTools.push(tp);
-        });
-        return sendJson(res, 200, {
-          ok: true,
-          engine: 'local-tool',
-          reply,
-          tools: executedTools,
-        });
-      }
-
-      if (engine === 'local-tool') {
-        // 如果用户在网页里用自然语言写了 # @local-agent 但选的是 0 额度模式，尝试判断是否可直接当命令或提示用 json:local-tool
-        return sendJson(res, 200, {
-          ok: true,
-          engine: 'local-tool',
-          reply:
-            '当前处于「⚡0额度纯工具模式」，请输出如下 JSON 数组调用本地工具（不消耗任何 CLI 额度）：\n' +
-            '```json:local-tool\n[{"tool": "search_code", "args": {"pattern": "关键词"}}]\n```\n' +
-            '（支持 read_file, search_code, list_dir, edit_file, write_file, run_command；若需调用本地大模型请在右下角切换为「🤖本地AGY」）',
-          tools: [],
-        });
-      }
-
-      const result = await acpBridge.ask(prompt, {
-        cwd: targetCwd,
-        newSession: body.newSession,
-      });
-      return sendJson(res, 200, { ok: true, engine: 'agy', ...result });
-    }
-
     if (req.method === 'POST' && pathname === '/new') {
       const body = await readJsonBody(req);
       const sid = await acpBridge.ensureSession(body.cwd || state.cwd, true);
@@ -5283,5 +5249,5 @@ server.listen(PORT, '127.0.0.1', () => {
     } catch {}
   }
   mcpRelay.start();
-  log(`Gemini Web 双向桥接与零 Token ReAct/MCP 服务已启动: http://127.0.0.1:${PORT} (PID=${process.pid}, 工作区: ${state.cwd})`);
+  log(`Gemini Web 双向桥接与原生 MCP 服务已启动: http://127.0.0.1:${PORT} (PID=${process.pid}, 工作区: ${state.cwd})`);
 });

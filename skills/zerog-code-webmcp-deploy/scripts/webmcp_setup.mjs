@@ -272,8 +272,9 @@ async function cmdStatus() {
       if (rel.endsWith('manifest.json')) {
         try {
           const m = JSON.parse(fs.readFileSync(full, 'utf8'));
-          if (semverGte(m.version, '2.8.0')) ok(`Chrome extension runtime: v${m.version}`);
-          else { warn(`Chrome extension runtime is v${m.version} (recommend >= 2.8.0)`); exitCode = 1; }
+          if (semverGte(m.version, '2.8.4')) ok(`Chrome extension runtime: v${m.version}`);
+          else if (semverGte(m.version, '2.8.0')) warn(`Chrome extension runtime is v${m.version} (recommend >= 2.8.4 for Tasks mode & code-link unwrapping)`);
+          else { warn(`Chrome extension runtime is v${m.version} (recommend >= 2.8.4)`); exitCode = 1; }
         } catch (err) {
           fail(`Invalid chrome manifest.json: ${err.message}`);
           exitCode = 1;
@@ -308,7 +309,7 @@ async function cmdStatus() {
         warn(`Last tunnel error: ${webMcp.lastError}`);
       }
     } else {
-      fail(`Web Bridge /web-mcp/status returned HTTP ${mcpRes.status} — Web Bridge may be older than v0.7.29.`);
+      fail(`Web Bridge /web-mcp/status returned HTTP ${mcpRes.status} — Web Bridge may be older than v0.7.33.`);
       exitCode = 1;
     }
   } catch (err) {
@@ -328,7 +329,6 @@ async function cmdConfigure() {
   const relayUrl = normalizeUrl(flags['relay-url'] || flags.url || '');
   const publicUrl = normalizeUrl(flags['public-url'] || relayUrl);
   const disable = Boolean(flags.disable);
-  const transport = String(flags.transport || 'auto').toLowerCase();
   const authMode = String(flags['auth-mode'] || (flags.username ? 'user' : flags['access-key'] ? 'key' : 'key')).toLowerCase();
 
   if (!disable && !relayUrl) {
@@ -346,7 +346,7 @@ async function cmdConfigure() {
 
   const body = {
     enabled: !disable,
-    toolTransport: transport,
+    toolTransport: 'mcp',
     relayUrl,
     publicMcpBaseUrl: publicUrl,
     authMode,
@@ -378,9 +378,9 @@ async function cmdConfigure() {
   }
 
   if (disable) {
-    ok('Web MCP tunnel disabled (local Web Channel will use Prompt ReAct).');
+    ok('Web MCP tunnel disabled (VS Code Web Channel requires Web MCP online and blocks sends with HTTP 503 while disabled).');
   } else if (status?.connected) {
-    ok(`Web MCP tunnel ONLINE! hostId=${status.hostId}, transport=${status.toolTransport}`);
+    ok(`Web MCP tunnel ONLINE! hostId=${status.hostId}, transport=${status.toolTransport || 'mcp'}`);
     ok(`Gemini Custom App MCP URL: ${status.mcpUrl}`);
     if (flags['show-token'] && status.mcpToken) {
       info(`MCP Token: ${status.mcpToken}`);
@@ -395,7 +395,6 @@ async function cmdConfigure() {
   if (flags['sync-editor']) {
     const syncPatch = {
       'agyTabs.webMcpEnabled': !disable,
-      'agyTabs.webMcpTransport': transport,
       'agyTabs.webMcpPublicUrl': publicUrl,
       'agyTabs.remoteRelayUrl': relayUrl,
       'agyTabs.remoteAuthMode': authMode,
@@ -455,7 +454,13 @@ async function cmdVerify() {
     process.exit(1);
   }
   const mcpSessionId = String(initRes.headers['mcp-session-id'] || '');
-  ok(`MCP initialize passed (${initRes.latencyMs}ms): server=${initRes.json.result.serverInfo.name}@${initRes.json.result.serverInfo.version}, session=${mcpSessionId || '(none)'}`);
+  const initInstructions = String(initRes.json.result.instructions || '');
+  const hasHarnessInstr = /Harness Bootstrap/i.test(initInstructions);
+  const hasCodeLocInstr = /Code Location Output Format/i.test(initInstructions);
+  ok(`MCP initialize passed (${initRes.latencyMs}ms): server=${initRes.json.result.serverInfo.name}@${initRes.json.result.serverInfo.version}, session=${mcpSessionId || '(none)'}, harnessInstr=${hasHarnessInstr}, codeLocFormat=${hasCodeLocInstr}`);
+  if (!hasHarnessInstr || !hasCodeLocInstr) {
+    warn('VPS mcpGateway.mjs or local Web Bridge may be older than v0.7.33 (missing dynamic Harness / code-location instructions).');
+  }
 
   const sessHeaders = mcpSessionId ? { ...authHeaders, 'Mcp-Session-Id': mcpSessionId } : authHeaders;
 
@@ -511,7 +516,7 @@ Usage:
   node webmcp_setup.mjs configure --relay-url <https://...> [--public-url <https://...>]
                                   [--auth-mode key|user|none] [--access-key <key>]
                                   [--username <u> --password <p>] [--device-name <name>]
-                                  [--transport auto|mcp|react] [--sync-editor code,cursor]
+                                  [--sync-editor code,cursor]
                                   [--disable] [--show-token] [--skip-probe]
   node webmcp_setup.mjs verify [--url <https://...>]
 `);

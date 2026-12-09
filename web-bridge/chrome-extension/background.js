@@ -1,4 +1,4 @@
-// Background Service Worker (v2.8.0):
+// Background Service Worker (v2.8.4):
 // 1. 严格隔离用户手动窗口 + 零残留受管窗口：绝不征用/跳转/关闭用户手动打开的 Gemini 页签，仅复用真实空闲的插件受管页签
 // 2. 串行路由 + 实时探活：单飞指令队列防并发抢占，派发前实时探测 streaming/thinking/pendingReply/hasConversation，后台 WEB_TICK 驱动不抢焦点
 // 3. 单会话精准中断：停止指令严格按 sessionId / webChatUrl 路由到对应标签页，绝不连带中断其它会话
@@ -369,6 +369,23 @@ function isTabLiveActive(state) {
   return Boolean(state && (state.watching || state.streaming || state.thinking || state.pendingReply));
 }
 
+function isSessionMcpBusy(sessionId, reqId = '') {
+  if (!serverMcpBusyMap || typeof serverMcpBusyMap !== 'object') return false;
+  const now = Date.now();
+  if (reqId && serverMcpBusyMap[reqId]) {
+    const e = serverMcpBusyMap[reqId];
+    if (e.inFlight || Number(e.holdUntil || 0) > now) return true;
+  }
+  if (sessionId) {
+    for (const entry of Object.values(serverMcpBusyMap)) {
+      if (entry && entry.sessionId === sessionId && (entry.inFlight || Number(entry.holdUntil || 0) > now)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isTabBusy(tabId, ignoreSessionId = '') {
   if (!tabId) return false;
   if (reservedTabIds.has(tabId)) return true;
@@ -376,6 +393,7 @@ function isTabBusy(tabId, ignoreSessionId = '') {
   if (boundSid && boundSid !== ignoreSessionId && serverActiveSessions.has(boundSid)) return true;
   const w = tabWatchingMap.get(tabId);
   if (isTabLiveActive(w)) return true;
+  if (boundSid !== ignoreSessionId && isSessionMcpBusy(boundSid, w?.reqId || '')) return true;
   const recentDispatch = tabLastDispatchedAt.get(tabId) || 0;
   if (Date.now() - recentDispatch < 12000 && (!ignoreSessionId || boundSid !== ignoreSessionId)) return true;
   return false;
@@ -478,18 +496,92 @@ async function createGeminiTab(url = 'https://gemini.google.com/app', active = t
   });
 }
 
+function urlMatchesNavigationTarget(actualUrl, targetUrl) {
+  const actual = String(actualUrl || '').trim();
+  const target = String(targetUrl || '').trim();
+  if (!target) return true;
+  if (isBlankNewChatUrl(target)) return isBlankNewChatUrl(actual);
+  const targetCid = extractChatIdFromUrl(target);
+  if (targetCid) return extractChatIdFromUrl(actual) === targetCid;
+  return actual.startsWith(target);
+}
+
+async function waitForBlankTabReady(tabId, timeoutMs = 4500) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const tab = await getTabById(tabId);
+    if (!tab) return { tab: null, clean: false };
+    if (tab.status === 'complete' && isBlankNewChatUrl(tab.url)) {
+      const live = await probeTabState(tabId, 420);
+      if (live && !live.hasConversation && !isTabLiveActive(live)) {
+        return { tab, clean: true };
+      }
+    }
+    await new Promise((r) => setTimeout(r, 260));
+  }
+  const finalTab = await getTabById(tabId);
+  const live = finalTab ? await probeTabState(tabId, 420) : null;
+  const clean = Boolean(finalTab && isBlankNewChatUrl(finalTab.url) && (!live || !live.hasConversation));
+  return { tab: finalTab, clean };
+}
+
+function waitForTabNavigation(tabId, targetUrl, prevUrl = '', timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    let sawLoading = false;
+    let settled = false;
+    const finish = (tab) => {
+      if (settled) return;
+      settled = true;
+      try {
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+      } catch (_) {}
+      resolve(tab);
+    };
+    const onUpdated = (updatedTabId, changeInfo, updatedTab) => {
+      if (updatedTabId !== tabId) return;
+      if (changeInfo.status === 'loading') sawLoading = true;
+      if (changeInfo.status === 'complete' && urlMatchesNavigationTarget(updatedTab?.url, targetUrl)) {
+        setTimeout(() => finish(updatedTab), 750);
+      }
+    };
+    try {
+      chrome.tabs.onUpdated.addListener(onUpdated);
+    } catch (_) {}
+
+    const check = async () => {
+      if (settled) return;
+      const tab = await getTabById(tabId);
+      if (!tab) return finish(null);
+      if (tab.status === 'loading') sawLoading = true;
+      const elapsed = Date.now() - start;
+      const urlMatched = urlMatchesNavigationTarget(tab.url, targetUrl);
+      const urlChanged = Boolean(prevUrl && tab.url && tab.url !== prevUrl);
+      // 防止 chrome.tabs.update 回调在进入 loading 前瞬间读到旧页的 status='complete' 而提前放行
+      if (tab.status === 'complete' && urlMatched && (sawLoading || urlChanged || elapsed >= 1400)) {
+        setTimeout(() => finish(tab), 750);
+        return;
+      }
+      if (elapsed >= timeoutMs) return finish(tab);
+      setTimeout(check, 220);
+    };
+    setTimeout(check, 180);
+  });
+}
+
 async function navigateGeminiTab(tabId, url, active = true) {
   let effectiveActive = active;
-  if (silentBackground && bridgeWindowId) {
-    const cur = await getTabById(tabId);
-    if (cur?.windowId === bridgeWindowId) effectiveActive = true;
+  const cur = await getTabById(tabId);
+  const prevUrl = cur?.url || '';
+  if (silentBackground && bridgeWindowId && cur?.windowId === bridgeWindowId) {
+    effectiveActive = true;
   }
   return new Promise((resolve) => {
     managedTabIds.add(tabId);
     savePersistedSessionMap();
     chrome.tabs.update(tabId, { url, active: effectiveActive }, async (tab) => {
       if (chrome.runtime.lastError || !tab?.id) return resolve(null);
-      const readyTab = await waitForTabComplete(tab.id);
+      const readyTab = await waitForTabNavigation(tab.id, url, prevUrl);
       resolve(readyTab || tab);
     });
   });
@@ -604,8 +696,17 @@ async function resolveTargetTabForCommand(cmd) {
       reservedTabIds.add(boundTab.id);
       try {
         if (allowAutoClose) await closeOtherSessionTabs(sid, boundTab.id);
-        if (isNewChat && !isBlankNewChatUrl(boundTab.url)) {
-          return await navigateGeminiTab(boundTab.id, 'https://gemini.google.com/app', !preserveUserFocus);
+        if (isNewChat) {
+          const liveBefore = await probeTabState(boundTab.id, 420);
+          if (!isBlankNewChatUrl(boundTab.url) || liveBefore?.hasConversation) {
+            const resetTab = await navigateGeminiTab(boundTab.id, 'https://gemini.google.com/app', !preserveUserFocus);
+            const verified = resetTab?.id ? await waitForBlankTabReady(resetTab.id) : { tab: null, clean: false };
+            if (verified.clean && verified.tab) return verified.tab;
+            // SPA 未清空旧对话 DOM：直接新建干净空白页签，彻底隔离旧会话
+            const fresh = await createGeminiTab('https://gemini.google.com/app', !preserveUserFocus);
+            if (fresh && sid) bindSessionToTab(sid, fresh.id, true);
+            return fresh;
+          }
         }
         // 如果命令指定了历史 webChatUrl 而当前绑定页签不是同一个 chatId，跳回对应历史聊天
         const targetCid = extractChatIdFromUrl(targetChatUrl);
@@ -687,9 +788,12 @@ async function resolveTargetTabForCommand(cmd) {
     reservedTabIds.add(idleManagedTab.id);
     try {
       const resetTab = await navigateGeminiTab(idleManagedTab.id, 'https://gemini.google.com/app', !preserveUserFocus);
-      if (resetTab && sid) bindSessionToTab(sid, resetTab.id, true);
-      if (allowAutoClose) await closeOtherSessionTabs(sid, resetTab?.id || idleManagedTab.id);
-      return resetTab;
+      const verified = resetTab?.id ? await waitForBlankTabReady(resetTab.id) : { tab: null, clean: false };
+      if (verified.clean && verified.tab) {
+        if (sid) bindSessionToTab(sid, verified.tab.id, true);
+        if (allowAutoClose) await closeOtherSessionTabs(sid, verified.tab.id);
+        return verified.tab;
+      }
     } finally {
       reservedTabIds.delete(idleManagedTab.id);
     }

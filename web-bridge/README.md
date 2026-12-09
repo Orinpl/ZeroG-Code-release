@@ -9,7 +9,7 @@
 | `mcp-server.mjs` | 可选的 stdio MCP 服务，向 `agy` / Claude Code 暴露 `gemini_web_ask` 与 `gemini_web_agent` 工具 |
 | `start-bridge.ps1` / `stop-bridge.ps1` | Windows 后台守护进程启停脚本（VS Code 重载窗口后仍保持常驻） |
 | `start-bridge.sh` / `stop-bridge.sh` | macOS / Linux 对应的后台守护进程启停脚本（与 PowerShell 版保持一致的 PID 与端口行为） |
-| `chrome-extension/` | 与 `gemini.google.com` 通信的 Chrome Manifest V3 拓展（`ZeroG Code — Gemini Web Bridge`，v2.8.0；预打包压缩包位于 `../dist/zerog-code-chrome-extension-2.8.0.zip`） |
+| `chrome-extension/` | 与 `gemini.google.com` 通信的 Chrome Manifest V3 拓展（`ZeroG Code — Gemini Web Bridge`，v2.8.0；预打包压缩包位于 `../dist/zerog-code-chrome-extension-2.8.4.zip`） |
 
 ## 运行目录
 
@@ -34,7 +34,7 @@ ZeroG Code 默认从以下路径查找并连接本地桥接守护进程：
    ```text
    %USERPROFILE%\.gemini\web-bridge\chrome-extension
    ```
-   *（macOS / Linux 选 `~/.gemini/web-bridge/chrome-extension`，或将 `../dist/zerog-code-chrome-extension-2.8.0.zip` 解压到固定目录后选择该目录。）*
+   *（macOS / Linux 选 `~/.gemini/web-bridge/chrome-extension`，或将 `../dist/zerog-code-chrome-extension-2.8.4.zip` 解压到固定目录后选择该目录。）*
 4. 在 Chrome 中登录 `https://gemini.google.com`。
 5. 验证本地桥接服务是否已成功连上浏览器：
    ```powershell
@@ -46,7 +46,7 @@ ZeroG Code 默认从以下路径查找并连接本地桥接守护进程：
 ## 重新打包 Chrome 拓展
 
 ```powershell
-../scripts/build_chrome_ext.ps1   # 输出 ../dist/zerog-code-chrome-extension-2.8.0.zip
+../scripts/build_chrome_ext.ps1   # 输出 ../dist/zerog-code-chrome-extension-2.8.4.zip
 ```
 
 ## 本地接口访问控制

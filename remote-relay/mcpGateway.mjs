@@ -18,12 +18,13 @@ const MCP_SERVER_NAME = 'zerog-web-mcp';
 const MCP_SERVER_VERSION = '1.0.0';
 
 const MCP_INSTRUCTIONS = [
-  'ZeroG Web MCP connects you directly to the user\'s local IDE workspace on their computer.',
-  '1. If the user message starts with a [ZeroG Workspace: sid=...] header, pass that exact `sid` in every tool call so tool cards, workspace cwd, and permissions align with the right IDE tab.',
-  '2. Prefer built-in file tools (`read_file`, `edit_file`, `write_file`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands — built-in write/delete tools automatically create pre-write snapshots and reversible trash backups.',
-  '3. Use `get_context` (`rules` / `memory` / `skills` / `index`) when workspace rules, project memory, or skills are relevant.',
-  '4. For long-running builds or dev servers, call `run_command` with `background: true` and read logs via `job_output`.',
-  '5. If a tool returns `needs_confirmation` with an `actionId` (when VS Code Ask-mode approval takes >40s), wait briefly and poll `confirm_action(actionId)` or inform the user which step is awaiting approval in VS Code.',
+  'ZeroG Web MCP connects you directly to the user\'s local IDE workspace and Chatbot-Harness governance layer.',
+  '1. Session Alignment: If the user message starts with [ZeroG Workspace: sid=...], pass that exact `sid` in every tool call so tool cards, cwd, permissions, and task state align with the active IDE tab.',
+  '2. Harness Bootstrap (Rules, Skills, Memory & Modes): Before editing code, debugging, reviewing, or running project workflows, call `get_context(kind="bootstrap", prompt="<user task>", includeContent=true)` ONCE to load active always-apply rules, prompt-matched skills (SKILL.md), memory, mode policy, and current task state in a single call. Follow all active rules and matched skill SOPs strictly.',
+  '3. No Redundant Context Calls: Never repeat identical `get_context` or `ws_info` calls within the same turn; use `read_file` or `get_context(kind="skills"|"rules"|"memory", query="...", includeContent=true)` only when you need a specific file.',
+  '4. Safety & Built-In Tools: Prefer built-in tools (`read_file`, `edit_file`, `write_file`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands — writes auto-create pre-write snapshots and soft-delete trash backups. Respect Plan/Ask/Accept-Edits/Auto mode boundaries.',
+  '5. Multi-Step Harness Workflow: Use `update_plan` to track multi-step plans & key findings; use `web_subagent` (`role="researcher"|"reviewer"|"planner"`) for parallel read-only cross-module research; use `run_command(background=true)` + `job_output` for long builds/servers.',
+  '6. Live Directives: If a tool result appends a mid-turn user steering block (`### 用户中途补充指令`), circuit-breaker warning (`⚠️ 熔断提示`), or `needs_confirmation` (`actionId` -> poll `confirm_action`), prioritize and obey it immediately.',
 ].join('\n');
 
 const SID_PROP = {
@@ -42,7 +43,7 @@ const READ_ONLY_ANNOTATIONS = {
 export const DEFAULT_MCP_TOOLS = [
   {
     name: 'ws_info',
-    description: 'Return active workspace path, available ZeroG sessions (sid), OS/shell info, and current permission mode.',
+    description: 'Return active workspace path, OS/shell info, current permission mode policy, and a Harness summary (always-apply rules, skills/memory counts, enabled MCP servers, task state).',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -51,13 +52,25 @@ export const DEFAULT_MCP_TOOLS = [
   },
   {
     name: 'get_context',
-    description: 'Read local ZeroG workspace context indices: project rules, memory notes, installed skills, or custom tool/MCP index.',
+    description: 'ZeroG Harness context loader: use kind="bootstrap" with prompt + includeContent=true ONCE per task to fetch active always-apply rules, matched skills, memory, mode policy, and task state in one call; or query specific rules/skills/memory/index/task.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['rules', 'memory', 'skills', 'index', 'all'], description: 'Context category to query (default: all).' },
-        query: { type: 'string', description: 'Optional keyword filter.' },
+        kind: {
+          type: 'string',
+          enum: ['bootstrap', 'rules', 'skills', 'memory', 'index', 'task', 'all'],
+          description: 'Context category: "bootstrap" (recommended one-shot full Harness bundle), "rules", "skills", "memory", "index", "task" (session goal/plan/budget), or "all".',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Current user task/question for automatic relevance routing of rules, skills, and memory (recommended with kind="bootstrap").',
+        },
+        query: { type: 'string', description: 'Optional keyword or exact rule/skill name filter.' },
+        includeContent: {
+          type: 'boolean',
+          description: 'When true, inline neutralized rule bodies, matched SKILL.md SOPs, or memory notes directly (defaults to true for kind="bootstrap").',
+        },
         sid: SID_PROP,
       },
     },
@@ -246,7 +259,7 @@ export const DEFAULT_MCP_TOOLS = [
   },
   {
     name: 'update_plan',
-    description: 'Update the live task plan / checklist displayed in the ZeroG Code IDE panel.',
+    description: 'Update the live Harness task state machine (goal, checklist steps, key findings) displayed in the ZeroG Code IDE panel and persisted across window rollovers.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -260,11 +273,16 @@ export const DEFAULT_MCP_TOOLS = [
               id: { type: 'string' },
               title: { type: 'string' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+              evidence: { type: 'string' },
             },
             required: ['title', 'status'],
           },
         },
+        stepId: { type: 'string', description: 'Optional single step id to update incrementally.' },
+        status: { type: 'string', enum: ['pending', 'in_progress', 'completed'], description: 'New status when updating a single stepId.' },
+        evidence: { type: 'string', description: 'Short file/verification evidence for stepId.' },
         addFinding: { type: 'string', description: 'Optional key finding to record.' },
+        findings: { type: 'array', items: { type: 'string' }, description: 'Optional list of key findings to record.' },
         sid: SID_PROP,
       },
     },
@@ -298,15 +316,18 @@ export const DEFAULT_MCP_TOOLS = [
   },
   {
     name: 'web_subagent',
-    description: 'Spawn an isolated background Gemini Web research subagent tab for parallel cross-module investigation.',
+    description: 'Spawn an isolated role-based Boomerang subagent tab (researcher / reviewer / planner) for parallel cross-module investigation and structured conclusions.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
-        role: { type: 'string', description: 'Subagent role preset, e.g. researcher, reviewer, planner.' },
+        role: { type: 'string', description: 'Boomerang subagent role preset: researcher (read-only trace), reviewer (read-only audit), or planner (read-only design).' },
         task: { type: 'string', description: 'Clear investigation goal for the subagent.' },
+        cwd: { type: 'string', description: 'Optional working directory for the subagent.' },
+        model: { type: 'string', description: 'Optional lightweight web model override (defaults to 4 Hydrogen / Flash).' },
+        effort: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional thinking effort (default: low).' },
         readOnly: { type: 'boolean', description: 'Keep subagent read-only (default: true).' },
-        maxSteps: { type: 'number', description: 'Max ReAct steps (default: 4).' },
+        maxSteps: { type: 'number', description: 'Max ReAct steps (default: 3-4 by role preset).' },
         sid: SID_PROP,
       },
       required: ['task'],
@@ -436,6 +457,7 @@ export function createMcpGateway({
             mcpTokenHash: String(rec.mcpTokenHash || ''),
             mcpTokenEnc: String(rec.mcpTokenEnc || ''),
             tools: Array.isArray(rec.tools) && rec.tools.length ? rec.tools : null,
+            instructions: typeof rec.instructions === 'string' && rec.instructions.trim() ? rec.instructions : '',
             createdAt: Number(rec.createdAt || Date.now()),
             lastSeenAt: Number(rec.lastSeenAt || Date.now()),
           });
@@ -460,6 +482,7 @@ export function createMcpGateway({
           mcpTokenHash: rec.mcpTokenHash,
           mcpTokenEnc: rec.mcpTokenEnc,
           tools: rec.tools || undefined,
+          instructions: rec.instructions || undefined,
           createdAt: rec.createdAt,
           lastSeenAt: rec.lastSeenAt,
         };
@@ -822,6 +845,9 @@ export function createMcpGateway({
       }
 
       const tools = Array.isArray(body.tools) && body.tools.length ? body.tools : (existing?.tools || DEFAULT_MCP_TOOLS);
+      const instructions = typeof body.instructions === 'string' && body.instructions.trim()
+        ? body.instructions.trim().slice(0, 6000)
+        : (existing?.instructions || '');
       const now = Date.now();
       const rec = {
         hostId,
@@ -831,6 +857,7 @@ export function createMcpGateway({
         mcpTokenHash,
         mcpTokenEnc: encryptSecret(mcpToken),
         tools,
+        instructions,
         createdAt: existing?.createdAt || now,
         lastSeenAt: now,
       };
@@ -1317,7 +1344,7 @@ export function createMcpGateway({
             protocolVersion: String(msg.params?.protocolVersion || MCP_DEFAULT_PROTOCOL),
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
-            instructions: MCP_INSTRUCTIONS,
+            instructions: hostRec.instructions || MCP_INSTRUCTIONS,
           },
         };
       }

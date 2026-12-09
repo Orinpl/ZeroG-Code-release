@@ -46,25 +46,21 @@ export function resolveSubagentRolePreset(rawRole) {
   return { preset: SUBAGENT_ROLE_PRESETS.researcher, displayRole: text || 'researcher' };
 }
 
-export function buildRoleSubagentProtocol({ displayCwd, rawRole, readOnly = true, maxSteps, shellHint = 'PowerShell命令' }) {
+export function buildRoleSubagentProtocol({ displayCwd, rawRole, readOnly = true, maxSteps, shortSid = '', shellHint = 'PowerShell命令' }) {
   const { preset, displayRole } = resolveSubagentRolePreset(rawRole);
   const steps = maxSteps || preset.defaultMaxSteps;
+  const modeId = readOnly ? 'plan' : 'accept-edits';
+  const sidPart = shortSid ? `sid=${shortSid} | ` : '';
+  const sidHint = shortSid ? `调用参数附带 \`sid="${shortSid}"\`` : '';
   const lines = [
+    `[ZeroG Workspace: ${sidPart}cwd=${displayCwd} | mode=${modeId} | role=${displayRole}]`,
     `### 本地子任务协作说明（${displayRole} · ${preset.label}）`,
-    `你是主对话派发的独立子代理（Boomerang Subagent），只需完成下方指定子任务并输出精炼结构化结论。工作区: \`${displayCwd}\`（最多 ${steps} 轮资料查询，禁止递归调用 web_subagent）。`,
-    '需要查阅文件或搜索代码时，在回复末尾附精简的 `json:local-tool` 数组清单（连续只读工具会自动并行执行）：',
-    '```json:local-tool',
-    '[',
-    '  {"tool": "search_code", "args": {"pattern": "关键词", "path": "可选目录"}},',
-    '  {"tool": "read_file", "args": {"path": "路径", "startLine": 1, "endLine": 160}}',
-    ']',
-    '```',
-    '可用工具：',
-    '- `get_context`: `{"kind": "rules|memory|skills|index", "query": "可选筛选词"}`',
-    '- `search_code` / `find_files` / `list_dir` / `read_file`',
-    readOnly
-      ? `- \`run_command\`: 仅限只读检查命令（${shellHint}）；当前为只读子代理，禁止修改文件`
-      : `- \`edit_file\` / \`write_file\` / \`run_command\`（${shellHint}）`,
+    `你是主对话派发的独立子代理（Boomerang Subagent），只需完成下方指定子任务并输出精炼结构化结论。工作区: \`${displayCwd}\`（建议最多 ${steps} 轮查询，禁止递归调用 \`web_subagent\`）。`,
+    `请直接通过原生 MCP 工具查阅工作区代码${sidHint ? `（${sidHint}）` : ''}：\`get_context\` / \`search_code\` / \`find_files\` / \`list_dir\` / \`read_file\`${
+      readOnly
+        ? ` / 只读 \`run_command\`（${shellHint}）；当前为只读子代理，禁止修改文件。`
+        : ` / \`edit_file\` / \`write_file\` / \`run_command\`（${shellHint}）。`
+    }`,
     `工作约束：${preset.workflowRule}`,
     preset.outputContract,
     '---',

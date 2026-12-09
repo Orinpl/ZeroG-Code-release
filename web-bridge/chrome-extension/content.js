@@ -1,4 +1,4 @@
-// ZeroG Code Bridge v2.8.0
+// ZeroG Code Bridge v2.8.4
 (function () {
   'use strict';
 
@@ -31,7 +31,6 @@
   };
   window.__AGWB_CONTENT_STATE__ = contentStateHandle;
 
-  let autoLoop = false; // 默认关闭页面自闭环，避免与 VS Code 服务端 ReAct 循环争抢
   // 发送策略（按输入框特征记忆）：默认仅走合成点击，不触发 chrome.debugger；
   // 仅当用户显式开启「可信发送」开关后，才允许合成失败时升级 chrome.debugger 并记忆该特征。
   const SEND_PROFILE_KEY = 'agwb_send_profile';
@@ -41,14 +40,9 @@
   let silentBackground = true;
   let sendProfile = { preferTrusted: false, strikes: 0, sig: '' };
   let lastSendAttempt = 'synthetic';
-  let localEngine = 'local-tool';
-  let isBridgeBusy = false;
   let isHandlingSendCommand = false;
   let initialModelsDiscovered = false;
   let isManagedByBridge = false; // 仅由 background 标记或收到 EXEC_WEB_COMMAND 的受管页签才会主动发现模型/上报全局状态
-  let lastExecutedHash = '';
-  let stableCandidateHash = '';
-  let stableCandidateSince = 0;
   let activeWatchState = null;
   const completedReqIds = new Set();
 
@@ -63,19 +57,6 @@
     } catch (_) {}
   }
   ensureKeepalivePort();
-
-  const BOOT_PROMPT = [
-    '### 工作区资料协作说明',
-    '我正在本地 IDE 中与你协作处理开发任务。你只需输出纯文本分析：当需要我帮你从工作区摘取文件片段、搜索符号、查阅规范/记忆或应用代码改动时，可在回复末尾附一段 `json:local-tool` 清单，我会在下条消息把对应资料贴给你。',
-    '```json:local-tool',
-    '[',
-    '  {"tool": "get_context", "args": {"kind": "rules"}},',
-    '  {"tool": "read_file", "args": {"path": "src/index.ts", "startLine": 1, "endLine": 120}}',
-    ']',
-    '```',
-    '可请求项：`get_context`（`rules`/`memory`/`skills`/`index`/`all`）、`read_file`、`find_files`、`search_code`、`list_dir`、`edit_file`、`write_file`、`run_command`、`mcp_list`、`mcp_call`、`web_subagent`（跨模块/长调用链并行调研，单批最多 2 个，后台轻页签用完即关，不占主上下文）。',
-    '协作习惯：已知落点直查；跨模块或预计 ≥3 轮调研优先同批并行派发最多 2 个 `web_subagent`；附 `json:local-tool` 清单后结束本条回复并等待资料补充；路径用反引号 `` `相对路径:行号` ``。收到请简短回复“协作已就绪”。',
-  ].join('\n');
 
   function bridgeRequest(method, endpoint, bodyObj) {
     return new Promise((resolve, reject) => {
@@ -151,29 +132,67 @@
   }
 
   const NON_MODEL_BTN_RE =
-    /上传|添加|文件|云端硬盘|工具|麦克风|语音|图片|相册|upload|attach|add\s*file|drive|tools?|mic|voice|photo/i;
+    /上传|添加|文件|云端硬盘|工具|麦克风|语音|图片|相册|对话|聊天|任务|upload|attach|add\s*file|drive|tools?|mic|voice|photo|^(?:chat|tasks?)$/i;
+  const BOGUS_MODEL_HEADER_RE =
+    /^(?:Gemini(?:\s*(?:Carbon|Neon|Argon|Hydrogen|Pro|Flash(?:-Lite)?|Ultra))?|对话|聊天|任务|任务模式|Chat|Tasks?)$/i;
+
+  function findComposerContainer() {
+    const ed = findGeminiEditor();
+    if (ed) {
+      const wrap = ed.closest('input-area-v2, .input-area-container, .text-input-field, form');
+      if (wrap) return wrap;
+    }
+    return document.querySelector('input-area-v2, .input-area-container, .text-input-field');
+  }
+
+  function isModelSwitcherButtonCandidate(b) {
+    if (!b || !isVisible(b)) return false;
+    if (b.closest('#agwb-root-panel, .cdk-overlay-container, conversations-list, bard-sidenav, mat-sidenav')) return false;
+    const label = cleanButtonLabel(b.innerText || b.textContent || '');
+    const aria = String(b.getAttribute('aria-label') || '').trim();
+    const meta = `${aria} ${label}`.trim();
+    if (!meta || NON_MODEL_BTN_RE.test(label) || NON_MODEL_BTN_RE.test(aria)) return false;
+    if (BOGUS_MODEL_HEADER_RE.test(label)) return false;
+    return true;
+  }
 
   function findWebModelSwitcherBtn() {
-    const dedicated = document.querySelector(
-      '[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, .bard-mode-switcher-button'
-    );
-    if (isVisible(dedicated)) return dedicated;
+    // 1. 优先在输入框 composer 区域内查找模型切换按钮（任务模式下为输入框右下角的模型下拉，避免误点顶栏 Gemini 标题）
+    const composer = findComposerContainer();
+    if (composer) {
+      const composerDedicated = composer.querySelectorAll(
+        '[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, .bard-mode-switcher-button, button.input-area-switch'
+      );
+      for (const b of composerDedicated) {
+        if (isModelSwitcherButtonCandidate(b)) return b;
+      }
+      const composerBtns = Array.from(composer.querySelectorAll('button, [role="button"]'));
+      for (const b of composerBtns) {
+        if (!isModelSwitcherButtonCandidate(b)) continue;
+        const cleaned = cleanButtonLabel(b.innerText || b.textContent || '');
+        if (!cleaned || cleaned.length > 32) continue;
+        if (/\b(Neon|Argon|Carbon|Hydrogen|Flash-Lite|Flash|Pro|Ultra|Deep\s*Think|Auto)\b|^自动$/i.test(cleaned)) {
+          return b;
+        }
+      }
+    }
 
-    // input-area-switch 仅在明确不是上传/工具按钮时作为兜底，避免误点「上传文件」菜单
+    // 2. 兜底：页面级专用选择器（排除顶栏品牌按钮与对话/任务分段胶囊）
+    const dedicatedList = document.querySelectorAll(
+      '[data-test-id="bard-mode-menu-button"], .bard-mode-switcher-button, bard-mode-switcher button'
+    );
+    for (const b of dedicatedList) {
+      if (isModelSwitcherButtonCandidate(b)) return b;
+    }
+
     const switchBtns = Array.from(document.querySelectorAll('button.input-area-switch'));
     for (const b of switchBtns) {
-      if (!isVisible(b)) continue;
-      if (b.closest('#agwb-root-panel, .cdk-overlay-container')) continue;
-      const meta = `${b.getAttribute('aria-label') || ''} ${cleanButtonLabel(b.innerText || b.textContent || '')}`.trim();
-      if (!meta || NON_MODEL_BTN_RE.test(meta)) continue;
-      return b;
+      if (isModelSwitcherButtonCandidate(b)) return b;
     }
 
     const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
     for (const b of candidates) {
-      if (!isVisible(b)) continue;
-      if (b.closest('#agwb-root-panel')) continue;
-      if (b.closest('.cdk-overlay-container')) continue;
+      if (!isModelSwitcherButtonCandidate(b)) continue;
       const cleaned = cleanButtonLabel(b.innerText || b.textContent || '');
       if (!cleaned || cleaned.length > 32) continue;
       if (/\b(Neon|Argon|Carbon|Hydrogen|Flash-Lite|Flash|Pro|Ultra|Deep\s*Think)\b/i.test(cleaned)) {
@@ -181,6 +200,16 @@
       }
     }
     return null;
+  }
+
+  async function waitForComposerModelSwitcher(maxWaitMs = 1800) {
+    const end = Date.now() + maxWaitMs;
+    while (Date.now() < end) {
+      const btn = findWebModelSwitcherBtn();
+      if (btn && isVisible(btn)) return btn;
+      await new Promise((r) => setTimeout(r, 180));
+    }
+    return findWebModelSwitcherBtn();
   }
 
   function getWebModelCurrentLabel() {
@@ -214,6 +243,7 @@
       if (/^(低|中|高|超高|极高|low|medium|high|xhigh|minimal|standard|max)$/i.test(title)) continue;
 
       const description = lines.slice(1).join(' · ').slice(0, 90);
+      if (!description && BOGUS_MODEL_HEADER_RE.test(title)) continue;
       const normKey = title.toLowerCase();
       if (seen.has(normKey)) continue;
       seen.add(normKey);
@@ -227,16 +257,17 @@
   }
 
   function getOverlayMenuItems(switcherBtn) {
+    // 严格只从真实弹出的 overlay / menu / listbox 采集菜单项，绝不扫描页面静态的 bard-mode-switcher 触发按钮（防止误抓 GeminiCarbon 等标题）
     const raw = Array.from(
       document.querySelectorAll(
-        '.cdk-overlay-container button, .cdk-overlay-container [role^="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container mat-list-item, .cdk-overlay-container .mat-mdc-menu-item, [role="menu"] button, [role="menu"] [role^="menuitem"], [role="listbox"] [role="option"], bard-mode-switcher button, .bard-mode-list button'
+        '.cdk-overlay-container button, .cdk-overlay-container [role^="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container mat-list-item, .cdk-overlay-container .mat-mdc-menu-item, [role="menu"] button, [role="menu"] [role^="menuitem"], [role="listbox"] [role="option"], .mat-mdc-menu-panel button, .bard-mode-list button'
       )
     );
     const seen = new Set();
     const res = [];
     for (const el of raw) {
       if (!isVisible(el)) continue;
-      if (el === switcherBtn) continue;
+      if (switcherBtn && (el === switcherBtn || el.contains(switcherBtn) || switcherBtn.contains(el))) continue;
       if (el.closest('#agwb-root-panel')) continue;
       if (seen.has(el)) continue;
       seen.add(el);
@@ -254,6 +285,207 @@
     } else {
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     }
+  }
+
+  // ─── Gemini 网页「对话 | 任务」模式切换（默认切到「任务」模式以挂载原生 MCP 工具）───
+  const TASK_MODE_LABEL_RE = /^(?:任务|任务模式|Tasks?)$/i;
+  const CHAT_MODE_LABEL_RE = /^(?:对话|聊天|Chat)$/i;
+  const ACTIVE_MODE_CLASS_RE =
+    /\b(?:selected|active|checked|is-selected|is-active|mat-mdc-tab-active|mdc-tab--active|mat-button-toggle-checked|mdc-segmented-button__segment--selected)\b/i;
+
+  function parseCssColorAlpha(colorStr) {
+    const s = String(colorStr || '').trim().toLowerCase();
+    if (!s || s === 'transparent') return 0;
+    const rgba = s.match(/^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)$/);
+    if (rgba) return Number(rgba[1]) || 0;
+    if (/^rgb\(/.test(s)) return 1;
+    return 0;
+  }
+
+  function getModePillVisualScore(el) {
+    let score = 0;
+    let cur = el;
+    for (let depth = 0; cur && depth < 2; depth++, cur = cur.parentElement) {
+      try {
+        const cs = window.getComputedStyle(cur);
+        const alpha = parseCssColorAlpha(cs.backgroundColor);
+        const shadow = cs.boxShadow && cs.boxShadow !== 'none' ? 0.25 : 0;
+        score = Math.max(score, alpha + shadow);
+      } catch (_) {}
+    }
+    return score;
+  }
+
+  function resolveModeControlElement(el) {
+    if (!el) return null;
+    if (el.tagName && el.tagName.toLowerCase() === 'mat-button-toggle') {
+      const innerBtn = el.querySelector('button');
+      if (innerBtn && isVisible(innerBtn)) return innerBtn;
+    }
+    return el;
+  }
+
+  function hasSharedCloseAncestor(a, b, maxDepth = 4) {
+    if (!a || !b) return false;
+    const ancestors = new Set();
+    let cur = a.parentElement;
+    for (let i = 0; cur && i < maxDepth; i++, cur = cur.parentElement) {
+      ancestors.add(cur);
+    }
+    cur = b.parentElement;
+    for (let i = 0; cur && i < maxDepth; i++, cur = cur.parentElement) {
+      if (ancestors.has(cur)) return true;
+    }
+    return false;
+  }
+
+  function findWebTaskModePair() {
+    const EXCLUDE_ANCESTOR_SEL =
+      '#agwb-root-panel, .cdk-overlay-container, model-response, user-query, conversations-list, bard-sidenav, mat-sidenav';
+
+    const matchPairFrom = (elements) => {
+      const taskCandidates = [];
+      const chatCandidates = [];
+      const seen = new Set();
+
+      for (const raw of elements) {
+        if (!isVisible(raw)) continue;
+        if (raw.closest(EXCLUDE_ANCESTOR_SEL)) continue;
+        const el = resolveModeControlElement(raw);
+        if (!el || !isVisible(el) || seen.has(el)) continue;
+        const text = cleanButtonLabel(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
+        if (!text || text.length > 16) continue;
+        if (TASK_MODE_LABEL_RE.test(text)) {
+          seen.add(el);
+          taskCandidates.push(el);
+        } else if (CHAT_MODE_LABEL_RE.test(text)) {
+          seen.add(el);
+          chatCandidates.push(el);
+        }
+      }
+
+      let best = null;
+      let bestDist = Infinity;
+      for (const taskBtn of taskCandidates) {
+        const tr = taskBtn.getBoundingClientRect();
+        const tcy = tr.top + tr.height / 2;
+        const tcx = tr.left + tr.width / 2;
+        for (const chatBtn of chatCandidates) {
+          if (taskBtn === chatBtn || taskBtn.contains(chatBtn) || chatBtn.contains(taskBtn)) continue;
+          if (!hasSharedCloseAncestor(taskBtn, chatBtn, 4)) continue;
+          const cr = chatBtn.getBoundingClientRect();
+          const ccy = cr.top + cr.height / 2;
+          const ccx = cr.left + cr.width / 2;
+          if (Math.abs(tcy - ccy) > 36) continue;
+          const horizDist = Math.abs(tcx - ccx);
+          if (horizDist > 220) continue;
+          if (horizDist < bestDist) {
+            bestDist = horizDist;
+            best = { taskBtn, chatBtn };
+          }
+        }
+      }
+      return best;
+    };
+
+    const primary = Array.from(
+      document.querySelectorAll(
+        'button, [role="tab"], [role="radio"], [role="button"], mat-button-toggle, [role="switch"], a, label'
+      )
+    );
+    const found = matchPairFrom(primary);
+    if (found) return found;
+
+    // 兜底：若「对话 | 任务」分段控件由自定义元素 / tabindex / span 渲染，仅匹配短叶节点并向上归并到可点击容器
+    const fallback = Array.from(document.querySelectorAll('[tabindex], span, div'))
+      .filter((el) => el.children.length <= 2)
+      .map((el) => el.closest('button, [role="tab"], [role="radio"], [role="button"], label, [tabindex]') || el);
+    return matchPairFrom(fallback);
+  }
+
+  function readElementActiveAttr(el) {
+    if (!el) return null;
+    const targets = [el];
+    const wrap = el.closest('mat-button-toggle, [role="tab"], [role="radio"]');
+    if (wrap && wrap !== el) targets.push(wrap);
+    for (const t of targets) {
+      for (const attr of ['aria-selected', 'aria-pressed', 'aria-checked', 'aria-current', 'data-selected', 'data-active']) {
+        const v = String(t.getAttribute(attr) || '').trim().toLowerCase();
+        if (v === 'true' || v === 'page' || v === 'step' || v === '1') return true;
+        if (v === 'false' || v === '0') return false;
+      }
+      const state = String(t.getAttribute('data-state') || '').trim().toLowerCase();
+      if (state === 'on' || state === 'active' || state === 'checked' || state === 'selected') return true;
+      if (state === 'off' || state === 'inactive' || state === 'unchecked') return false;
+    }
+    return null;
+  }
+
+  function hasActiveClass(el) {
+    if (!el) return false;
+    const targets = [el];
+    const wrap = el.closest('mat-button-toggle, [role="tab"], [role="radio"]');
+    if (wrap && wrap !== el) targets.push(wrap);
+    return targets.some((t) => ACTIVE_MODE_CLASS_RE.test(String(t.className || '')));
+  }
+
+  function isTaskModeButtonActive(taskBtn, chatBtn) {
+    if (!taskBtn) return null;
+    const taskAttr = readElementActiveAttr(taskBtn);
+    const chatAttr = readElementActiveAttr(chatBtn);
+    if (taskAttr === true) return true;
+    if (taskAttr === false && chatAttr === true) return false;
+    if (chatAttr === true && taskAttr === null) return false;
+
+    const taskCls = hasActiveClass(taskBtn);
+    const chatCls = hasActiveClass(chatBtn);
+    if (taskCls && !chatCls) return true;
+    if (chatCls && !taskCls) return false;
+
+    const taskScore = getModePillVisualScore(taskBtn);
+    const chatScore = getModePillVisualScore(chatBtn);
+    if (taskScore > chatScore + 0.15) return true;
+    if (chatScore > taskScore + 0.15) return false;
+
+    return taskAttr;
+  }
+
+  async function ensureWebTaskMode(desired = true) {
+    if (!desired) return { found: false, active: false, switched: false };
+    let pair = findWebTaskModePair();
+    // 新会话首屏刚加载时，分段按钮可能晚于输入框渲染几百毫秒
+    if (!pair && !extractChatIdFromHref(window.location.href) && countUserQueries() === 0) {
+      for (let i = 0; i < 3 && !pair; i++) {
+        await new Promise((r) => setTimeout(r, 240));
+        pair = findWebTaskModePair();
+      }
+    }
+    if (!pair) return { found: false, active: false, switched: false };
+
+    const before = isTaskModeButtonActive(pair.taskBtn, pair.chatBtn);
+    if (before === true) {
+      return { found: true, active: true, switched: false };
+    }
+
+    simulateClick(pair.taskBtn);
+    await new Promise((r) => setTimeout(r, 260));
+
+    let afterPair = findWebTaskModePair();
+    let after = afterPair ? isTaskModeButtonActive(afterPair.taskBtn, afterPair.chatBtn) : true;
+    if (after === false && allowTrustedSend && afterPair?.taskBtn) {
+      const r = afterPair.taskBtn.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        await requestTrustedInput({
+          kind: 'click',
+          x: Math.round(r.x + r.width / 2),
+          y: Math.round(r.y + r.height / 2),
+        });
+        await new Promise((r) => setTimeout(r, 260));
+        afterPair = findWebTaskModePair();
+        after = afterPair ? isTaskModeButtonActive(afterPair.taskBtn, afterPair.chatBtn) : true;
+      }
+    }
+    return { found: true, active: after !== false, switched: true };
   }
 
   const EFFORT_MATCHERS = {
@@ -295,9 +527,12 @@
 
     if (!modelAlreadyMatches || forceDiscover) {
       simulateClick(btn);
-      await new Promise((r) => setTimeout(r, 320));
-
-      const items = getOverlayMenuItems(btn);
+      let items = [];
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 320 : 180));
+        items = getOverlayMenuItems(btn);
+        if (items.length > 0) break;
+      }
       availableModels = parseOverlayModelItems(items);
 
       if (!modelAlreadyMatches && modelKeyword) {
@@ -817,6 +1052,45 @@
     return raw;
   }
 
+  const CODE_HREF_EXT_RE =
+    /\.(lua|js|mjs|cjs|ts|tsx|jsx|py|cpp|cc|cxx|c|h|hpp|inl|cs|java|go|rs|rb|php|sh|ps1|bat|cmd|json|jsonc|jsonl|yaml|yml|toml|ini|cfg|xml|html|htm|css|scss|less|md|mdc|txt|sql|proto|uproject|uplugin|ush|usf|xlsx|xls|csv)(?:(?:#L?|:)\d+(?:-L?\d+)?(?:C\d+)?)?$/i;
+
+  function unwrapMangledWebCodeUrl(rawHref) {
+    const s = String(rawHref || '').trim();
+    if (!/^https?:\/\//i.test(s)) return '';
+    try {
+      const u = new URL(s);
+      const host = u.hostname.toLowerCase();
+      let cand = '';
+      if ((host === 'www.google.com' || host === 'google.com') && (u.pathname === '/search' || u.pathname === '/url')) {
+        cand = (u.searchParams.get('q') || u.searchParams.get('url') || '').trim();
+      } else if (host === 'gemini.google.com') {
+        const rawPath = `${u.pathname}${u.hash || ''}`.replace(/^\/+/, '');
+        const stripped = rawPath.replace(/^app\//i, '');
+        if (!/^(?:app|usage|settings|gems|updates|download|share)(?:\/[a-zA-Z0-9_-]{8,})?$/i.test(rawPath)) {
+          cand = stripped;
+        }
+      }
+      if (!cand) return '';
+      try { cand = decodeURIComponent(cand); } catch (_) {}
+      cand = cand.replace(/^['"`]+|['"`]+$/g, '').trim();
+      if (!cand || /^https?:\/\//i.test(cand) || cand.startsWith('//')) return '';
+      if (!CODE_HREF_EXT_RE.test(cand)) return '';
+      if (!/[\\/]/.test(cand) && !/(?:#L?|:)\d+/.test(cand)) return '';
+      return cand;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function normalizeMangledWebCodeLinks(md) {
+    if (!md) return '';
+    return String(md).replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (full, label, href) => {
+      const unwrapped = unwrapMangledWebCodeUrl(href);
+      return unwrapped ? `[${label}](${unwrapped})` : full;
+    });
+  }
+
   function domToMarkdown(node) {
     if (!node) return '';
     if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
@@ -881,6 +1155,10 @@
       const href = (node.getAttribute('href') || '').trim();
       const label = inner.trim();
       if (href && !/^javascript:/i.test(href) && !/^unsafe:/i.test(href)) {
+        const unwrapped = unwrapMangledWebCodeUrl(href);
+        if (unwrapped) {
+          return `[${label || unwrapped}](${unwrapped})`;
+        }
         return `[${label || href}](${href})`;
       }
       return label;
@@ -910,9 +1188,22 @@
 
   function extractResponseMarkdown(respNode) {
     if (!respNode) return '';
+    // 原生 MCP 中途调工具时，Gemini 网页端可能在同一 <model-response> 内拆分出多个 <message-content> 块
+    const mcNodes = Array.from(respNode.querySelectorAll('message-content')).filter((el) => {
+      if (el.closest('model-thoughts, .thoughts-container')) return false;
+      const parentMc = el.parentElement?.closest('message-content');
+      return !parentMc || !respNode.contains(parentMc);
+    });
+    if (mcNodes.length > 0) {
+      const chunks = [];
+      for (const mc of mcNodes) {
+        const mdEl = mc.querySelector('.markdown') || mc;
+        const txt = domToMarkdown(mdEl).replace(/\n{3,}/g, '\n\n').trim();
+        if (txt) chunks.push(txt);
+      }
+      if (chunks.length > 0) return chunks.join('\n\n');
+    }
     const contentRoot =
-      respNode.querySelector('message-content .markdown') ||
-      respNode.querySelector('message-content') ||
       respNode.querySelector('.model-response-text') ||
       respNode;
     return domToMarkdown(contentRoot)
@@ -1021,38 +1312,12 @@
     return '';
   }
 
-  function extractLatestAgentTask() {
-    const blocks = Array.from(
-      document.querySelectorAll('model-response pre code, message-content pre code, pre code')
-    );
-    let found = '';
-    for (const codeEl of blocks) {
-      if (codeEl.closest('user-query, .user-query-container')) continue;
-      const raw = (codeEl.innerText || codeEl.textContent || '').trim();
-      if (!raw) continue;
-      if (raw.includes('请在这里写你要交给本地 Agent 执行的具体任务')) continue;
-      if (raw.includes('"pattern": "functionName"') && raw.includes('"src/index.ts"') && raw.includes('"endLine": 120')) continue;
-
-      const lines = raw.split(/\r?\n/);
-      const firstLine = lines[0].trim();
-      const headerText = (codeEl.closest('code-block, .code-block')?.innerText || '').toLowerCase();
-
-      if (/^#\s*@?local-(?:tool|agent)$/i.test(firstLine)) {
-        const body = lines.slice(1).join('\n').trim();
-        if (body) found = body;
-      } else if (headerText.includes('local-tool') || headerText.includes('local-agent')) {
-        found = raw;
-      }
-    }
-    return found;
-  }
-
   const box = document.createElement('div');
   box.id = 'agwb-root-panel';
   box.style.cssText = [
     'position:fixed;bottom:18px;right:18px;z-index:999999;',
     'background:#18181b;color:#f4f4f5;border:1px solid #3f3f46;',
-    'border-radius:10px;padding:10px 12px;width:320px;',
+    'border-radius:10px;padding:10px 12px;width:300px;',
     'box-shadow:0 8px 24px rgba(0,0,0,0.45);font:12px/1.4 system-ui,-apple-system,sans-serif;',
   ].join('');
 
@@ -1072,20 +1337,11 @@
       <label style="cursor:pointer;display:flex;align-items:center;gap:3px;color:#f59e0b;" title="默认关闭以降低风控暴露；仅当新版 Gemini 忽略普通点击无法发送时勾选（发送瞬间会短暂调用 chrome.debugger）">
         <input type="checkbox" id="agwb-trusted" style="margin:0;"> 可信发送
       </label>
-      <label style="cursor:pointer;display:flex;align-items:center;gap:3px;color:#a1a1aa;" title="仅纯网页对话时勾选；使用 VS Code 插件时保持关闭">
-        <input type="checkbox" id="agwb-auto" style="margin:0;"> 自闭环
-      </label>
     </div>
     <div id="agwb-status" style="color:#a1a1aa;background:#27272a;padding:5px 8px;border-radius:6px;margin-bottom:8px;min-height:18px;word-break:break-all;max-height:72px;overflow:auto;">
       正在连接本地 Bridge (127.0.0.1:18765)...
     </div>
-    <div style="display:flex;flex-wrap:wrap;gap:6px;">
-      <button id="agwb-btn-boot" style="flex:1;cursor:pointer;padding:5px 6px;border-radius:5px;border:none;background:#2563eb;color:#fff;font-size:11px;">📋 注入协议</button>
-      <button id="agwb-btn-run" style="flex:1;cursor:pointer;padding:5px 6px;border-radius:5px;border:none;background:#059669;color:#fff;font-size:11px;">▶️ 执行最新块</button>
-      <button id="agwb-btn-engine" style="flex:1;cursor:pointer;padding:5px 6px;border-radius:5px;border:none;background:#7c3aed;color:#fff;font-size:11px;">⚡ 0额度纯工具</button>
-    </div>
-    <div style="display:flex;gap:6px;margin-top:6px;">
-      <button id="agwb-btn-sel" style="flex:1;cursor:pointer;padding:4px 6px;border-radius:5px;border:1px solid #3f3f46;background:#27272a;color:#e4e4e7;font-size:11px;">📤 发选中文字</button>
+    <div style="display:flex;gap:6px;">
       <button id="agwb-btn-stop" style="flex:1;cursor:pointer;padding:4px 6px;border-radius:5px;border:1px solid #7f1d1d;background:#450a0a;color:#fca5a5;font-size:11px;">⏹️ 停止执行</button>
     </div>
   `;
@@ -1097,24 +1353,15 @@
   const dotEl = box.querySelector('#agwb-dot');
   const webModelEl = box.querySelector('#agwb-webmodel');
   const statusEl = box.querySelector('#agwb-status');
-  const autoChk = box.querySelector('#agwb-auto');
   const trustedChk = box.querySelector('#agwb-trusted');
   const silentChk = box.querySelector('#agwb-silent');
-  const engineBtn = box.querySelector('#agwb-btn-engine');
 
-  autoChk.onchange = () => { autoLoop = autoChk.checked; };
   if (trustedChk) {
     trustedChk.onchange = () => { setTrustedSendEnabled(trustedChk.checked); };
   }
   if (silentChk) {
     silentChk.onchange = () => { setSilentBackgroundEnabled(silentChk.checked); };
   }
-  engineBtn.onclick = () => {
-    localEngine = localEngine === 'local-tool' ? 'agy' : 'local-tool';
-    engineBtn.textContent = localEngine === 'local-tool' ? '⚡ 0额度纯工具' : '🤖 本地AGY';
-    engineBtn.style.background = localEngine === 'local-tool' ? '#7c3aed' : '#d97706';
-    bridgeRequest('POST', '/web-brain/set-model', { backend: localEngine }).catch(() => {});
-  };
 
   // ─── ISOLATED DOM 流式监控（不注入 MAIN 世界，不篡改 XHR/fetch）───
   async function reportWithRetry(body, tries = 4) {
@@ -1174,6 +1421,82 @@
 
   function countUserQueries() {
     return document.querySelectorAll('user-query, .user-query-container').length;
+  }
+
+  function getLatestUserQueryText() {
+    const list = document.querySelectorAll('user-query, .user-query-container');
+    if (!list.length) return '';
+    return extractCleanUserQueryText(list[list.length - 1]);
+  }
+
+  function buildPromptMatchMeta(promptText, explicitShortSid = '') {
+    const raw = String(promptText || '').trim();
+    const sidMatch = raw.match(/\[ZeroG Workspace:\s*sid=(s[0-9a-f]{5})\b/i);
+    const expectedSid = String(explicitShortSid || sidMatch?.[1] || '').trim().toLowerCase();
+    const stripped = raw
+      .replace(/^(?:### 工作区资料协作说明|### 本地协作约定|### 本地开发工作区工具说明|\[System Tool Protocol\]|\[ZeroG Workspace:)[\s\S]*?(?:\n---\s*\n+|\s+---\s+)/i, '')
+      .trim();
+    const compactRaw = raw.replace(/\s+/g, '').toLowerCase();
+    const compactClean = (stripped || raw).replace(/\s+/g, '').toLowerCase();
+    return {
+      expectedSid,
+      rawHead: compactRaw.slice(0, 32),
+      cleanHead: compactClean.slice(0, 32),
+      cleanTail: compactClean.length > 32 ? compactClean.slice(-32) : compactClean,
+    };
+  }
+
+  function doesLatestUserQueryMatch(st) {
+    const latestRaw = getLatestUserQueryText();
+    const latest = latestRaw.replace(/\s+/g, '').toLowerCase();
+    if (!latest) return false;
+    const meta = st?.promptMeta;
+    if (!meta) return true;
+    if (meta.expectedSid && latest.includes(meta.expectedSid)) return true;
+    if (meta.cleanHead && meta.cleanHead.length >= 4 && latest.includes(meta.cleanHead)) return true;
+    if (meta.cleanTail && meta.cleanTail.length >= 4 && latest.includes(meta.cleanTail)) return true;
+    if (meta.rawHead && meta.rawHead.length >= 6 && latest.includes(meta.rawHead)) return true;
+    if (meta.cleanTail && meta.cleanTail.length < 4) {
+      return latest === meta.cleanTail || latest.endsWith(meta.cleanTail);
+    }
+    return false;
+  }
+
+  const NATIVE_MCP_APPROVAL_RE =
+    /(?:lm_task_permissions|要允许\s*Gemini\s*使用|选择允许\s*Gemini\s*在此应用上执行操作|Let\s+Gemini\s+use\s+["“][^"”]+["”]\s+from\b|Allow\s+Gemini\s+to\s+use\b)/i;
+
+  function isNativeMcpApprovalCard(respNode, extractedText) {
+    const txt = String(extractedText || '').trim();
+    if (!txt || !NATIVE_MCP_APPROVAL_RE.test(txt)) return false;
+    if (respNode) {
+      const btns = Array.from(respNode.querySelectorAll('button, [role="button"]'));
+      const hasApprovalBtn = btns.some((b) => {
+        if (!isVisible(b)) return false;
+        const label = `${b.getAttribute('aria-label') || ''} ${b.innerText || b.textContent || ''}`.trim();
+        return /^(?:允许|始终允许|同意|拒绝|Allow|Allow once|Always allow|Deny|Cancel)$/i.test(label) ||
+          /(?:允许一次|始终允许|允许使用|Always allow|Allow once)/i.test(label);
+      });
+      if (hasApprovalBtn) return true;
+    }
+    return txt.length < 700;
+  }
+
+  function findNewChatTrigger() {
+    const selectors = [
+      '[data-test-id="new-chat-button"] button',
+      '[data-test-id="new-chat-button"]',
+      'a[data-test-id="new-chat-button"]',
+      'button[aria-label*="发起新对话"]',
+      'button[aria-label*="新对话"]',
+      'button[aria-label*="New chat"]',
+      'a[aria-label*="发起新对话"]',
+      'a[aria-label*="New chat"]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el && isVisible(el) && !el.closest('#agwb-root-panel')) return el;
+    }
+    return null;
   }
 
   // 仅检查本轮新增的回复节点是否处于「思考中」，绝不扫描上一轮已结束的旧 model-thoughts 节点（否则会误置 hasStarted=true 导致死锁）
@@ -1238,55 +1561,124 @@
       return;
     }
 
+    const now = Date.now();
+    const curChatId = extractChatIdFromHref(window.location.href);
+    // 会话边界保护：若本轮已锁定 chatId（来自历史续聊或本轮发出后落地的新 chatId），而页签中途切到了别的对话，严禁把别的会话正文回传给当前 VS Code 标签页
+    if (st.boundChatId && curChatId && curChatId !== st.boundChatId) {
+      statusEl.textContent = '⚠️ 检测到浏览器页签已切换到其他对话，已暂停回传防止串话';
+      return;
+    }
+    if (st.sent && !st.boundChatId && curChatId && curChatId !== st.baselineChatId) {
+      st.boundChatId = curChatId;
+    }
+
+    const userCount = countUserQueries();
     const nodes = getModelResponseNodes();
     const streaming = isGeminiWebStreaming();
     const thinking = isGeminiThinking(st.baselineCount);
-    let currentText = '';
-    let currentThoughts = '';
+    const hasNewUserQuery = userCount > st.baselineUserCount;
+    const latestQueryRaw = hasNewUserQuery ? getLatestUserQueryText() : '';
+    const latestQueryMatches = hasNewUserQuery ? doesLatestUserQueryMatch(st) : false;
 
-    if (nodes.length > st.baselineCount) {
-      st.hasStarted = true;
-      const targetNode = nodes[nodes.length - 1];
-      currentText = extractResponseMarkdown(targetNode);
-      currentThoughts = extractResponseThoughts(targetNode);
-    } else if (nodes.length === st.baselineCount && st.baselineCount > 0) {
-      const targetNode = nodes[nodes.length - 1];
-      const latest = extractResponseMarkdown(targetNode);
-      if (latest && latest !== st.baselineLastText) {
-        st.hasStarted = true;
-        currentText = latest;
-        currentThoughts = extractResponseThoughts(targetNode);
+    // 跨会话防串话：页签若突然加载出其它对话的气泡（最新 user-query 已渲染出文本但与本轮 prompt/sid 不匹配），绝不误判为本轮已发送或误读其回复
+    const foreignConversationDetected =
+      hasNewUserQuery && !st.sent && latestQueryRaw.replace(/\s+/g, '').length >= 6 && !latestQueryMatches;
+
+    // 用户消息已出现在对话里且与本轮提示词/sid 匹配 = 已发出；立即通知服务端释放「串行发送锁」
+    if (!st.sent && !foreignConversationDetected) {
+      const confirmedSent =
+        latestQueryMatches ||
+        (!hasNewUserQuery && nodes.length > st.baselineCount && st.baselineUserCount > 0 && doesLatestUserQueryMatch(st));
+      if (confirmedSent) {
+        st.sent = true;
+        if (curChatId && (!st.newChat || curChatId !== st.baselineChatId)) {
+          st.boundChatId = curChatId;
+        }
+        noteDelivery(true, lastSendAttempt);
+        bridgeRequest('POST', '/browser/report', {
+          requestId: st.reqId,
+          step: st.step,
+          status: 'sent',
+          ...(curChatId ? { webChatUrl: window.location.href } : {}),
+        }).catch(() => {});
       }
     }
 
-    if (streaming || thinking) st.hasStarted = true;
-    // 用户消息已出现在对话里 = 已发出；立即通知服务端释放「串行发送锁」，允许其它对话栏开始发送
-    if (!st.sent && (countUserQueries() > st.baselineUserCount || nodes.length > st.baselineCount)) {
-      st.sent = true;
-      noteDelivery(true, lastSendAttempt);
-      bridgeRequest('POST', '/browser/report', {
-        requestId: st.reqId,
-        step: st.step,
-        status: 'sent',
-        ...(extractChatIdFromHref(window.location.href) ? { webChatUrl: window.location.href } : {}),
-      }).catch(() => {});
+    let currentText = '';
+    let currentThoughts = '';
+    let pendingMcpApproval = false;
+
+    if (!foreignConversationDetected && (st.sent || streaming || thinking)) {
+      if (nodes.length > st.baselineCount) {
+        const targetNode = nodes[nodes.length - 1];
+        const rawMd = extractResponseMarkdown(targetNode);
+        if (isNativeMcpApprovalCard(targetNode, rawMd)) {
+          pendingMcpApproval = true;
+          st.hasStarted = true;
+        } else {
+          st.hasStarted = true;
+          currentText = rawMd;
+          currentThoughts = extractResponseThoughts(targetNode);
+        }
+      } else if (st.sent && nodes.length === st.baselineCount && st.baselineCount > 0) {
+        const targetNode = nodes[nodes.length - 1];
+        const latest = extractResponseMarkdown(targetNode);
+        if (latest && latest !== st.baselineLastText) {
+          if (isNativeMcpApprovalCard(targetNode, latest)) {
+            pendingMcpApproval = true;
+            st.hasStarted = true;
+          } else {
+            st.hasStarted = true;
+            currentText = latest;
+            currentThoughts = extractResponseThoughts(targetNode);
+          }
+        }
+      }
     }
-    const now = Date.now();
+
+    if (!foreignConversationDetected && (streaming || thinking)) st.hasStarted = true;
+
+    // 原生 MCP 工具授权卡片（如“要允许 Gemini 使用 read file 吗？”）：绝不当作最终回答结束本轮，保持监听等待用户在 Chrome 点击允许
+    if (pendingMcpApproval) {
+      st.stableTicks = 0;
+      st.lastChangeAt = now;
+      statusEl.textContent = '🔐 Gemini 网页等待授权 MCP 工具，请在 Chrome 对应页签点击「允许」...';
+      dotEl.style.background = '#f59e0b';
+      if (now - (st.lastApprovalHeartbeatAt || 0) > 6000) {
+        st.lastApprovalHeartbeatAt = now;
+        st.lastHeartbeatAt = now;
+        const notice = '⏳ Gemini 网页正在等待你点击「允许」授权执行本地 MCP 工具，请在 Chrome 对应页签确认…';
+        bridgeRequest('POST', '/browser/report', {
+          requestId: st.reqId,
+          step: st.step,
+          status: 'streaming',
+          activelyGenerating: true,
+          text: st.lastReportedText || '',
+          thoughts: st.lastReportedThoughts
+            ? (st.lastReportedThoughts.includes(notice) ? st.lastReportedThoughts : `${st.lastReportedThoughts}\n${notice}`)
+            : notice,
+          ...(curChatId ? { webChatUrl: window.location.href } : {}),
+        }).catch(() => {});
+      }
+      return;
+    }
 
     // 若消息迟迟未发出（独立于 hasStarted 判定！）：12s 自动重填补点一次，42s 上报可重试错误由服务端重派发
-    if (!st.sent && !streaming && nodes.length <= st.baselineCount) {
-      if (!st.resendTried && st.prompt && now - st.startedAt > 12000) {
+    if (!st.sent && !streaming && (nodes.length <= st.baselineCount || foreignConversationDetected)) {
+      if (!foreignConversationDetected && !st.resendTried && st.prompt && now - st.startedAt > 12000) {
         st.resendTried = true;
         statusEl.textContent = '🔄 检测到消息尚未发出，正在自动补发...';
         sendTextToGeminiWeb(st.prompt, []).catch(() => {});
         return;
       }
-      if (now - st.startedAt > 42000) {
+      if (now - st.startedAt > 42000 || (foreignConversationDetected && now - st.startedAt > 6000)) {
         const reqId = st.reqId;
         const step = st.step;
         completedReqIds.add(st.cmdKey);
         activeWatchState = null;
-        statusEl.textContent = '❌ 消息未能发出，正在交由本地服务重试';
+        statusEl.textContent = foreignConversationDetected
+          ? '⚠️ 检测到页签显示了非本会话对话，交由本地服务重开独立页签重试'
+          : '❌ 消息未能发出，正在交由本地服务重试';
         noteDelivery(false, lastSendAttempt);
         const limitNotice = detectUsageLimitNotice(null);
         const pageErr = detectPageErrorNotice();
@@ -1295,11 +1687,13 @@
           step,
           status: 'error',
           retryable: !limitNotice,
-          error: limitNotice
-            ? `Gemini 网页提示已达用量上限: ${limitNotice}`
-            : pageErr
-              ? `Gemini 网页提示异常: ${pageErr}`
-              : '消息 42s 内没有出现在 Gemini 对话里（输入框或发送按钮未响应）',
+          error: foreignConversationDetected
+            ? '检测到浏览器页签渲染了其他历史会话，已阻止串话并触发重开干净页签重试'
+            : limitNotice
+              ? `Gemini 网页提示已达用量上限: ${limitNotice}`
+              : pageErr
+                ? `Gemini 网页提示异常: ${pageErr}`
+                : '消息 42s 内没有出现在 Gemini 对话里（输入框或发送按钮未响应）',
           limitNotice,
         });
         return;
@@ -1308,9 +1702,7 @@
 
     if (currentText && !isCannedOrTransientErrorReply(currentText)) {
       const prevBest = st.bestText || '';
-      const curHasTool = /local-tool|"tool"\s*:/.test(currentText);
-      const prevHasTool = /local-tool|"tool"\s*:/.test(prevBest);
-      if (currentText.length >= prevBest.length || (curHasTool && !prevHasTool)) {
+      if (currentText.length >= prevBest.length) {
         st.bestText = currentText;
       }
     }
@@ -1382,7 +1774,7 @@
         const respNode = finalNodes[finalNodes.length - 1];
         (async () => {
           const copiedMd = await withTimeout(extractResponseViaCopyButton(respNode, currentText), 4000, '');
-          const finalText = copiedMd || currentText;
+          const finalText = normalizeMangledWebCodeLinks(copiedMd || currentText);
           const excludeSid = savedSt.baselineChatId ? '' : savedSt.baselineSidebarChatId || '';
           const finalChatUrl = await waitForConversationUrl(2200, excludeSid);
           const isTransientErrReply = isCannedOrTransientErrorReply(finalText);
@@ -1837,15 +2229,25 @@
     }
 
     if (cmd.action === 'set_model') {
-      const isDiscoverOnly = Boolean(cmd.discover) && !cmd.webModel && !cmd.webEffort;
+      const isDiscoverOnly = Boolean(cmd.discover) && !cmd.webModel;
+      const wantTaskMode = cmd.webTaskMode !== false;
       statusEl.textContent = isDiscoverOnly
-        ? '🔍 正在同步网页端可用模型列表...'
-        : `🔄 正在切换网页端模型 (${cmd.webModel || '当前'} · ${cmd.webEffort || ''})...`;
-      const info = await applyWebModelAndEffort(cmd.webModel, cmd.webEffort, Boolean(cmd.discover));
+        ? '🔍 正在切换任务模式并同步网页端可用模型列表...'
+        : `🔄 正在切换任务模式与网页端模型 (${cmd.webModel || '当前'})...`;
+      // 先切到「任务」页签并等待任务模式输入框/模型下拉稳定，再捕获或切换模型（任务模式无 effort 档位）
+      let taskModeRes = { found: false, active: false, switched: false };
+      if (wantTaskMode) {
+        taskModeRes = await ensureWebTaskMode(true);
+        if (taskModeRes.switched) {
+          await new Promise((r) => setTimeout(r, 260));
+          await waitForComposerModelSwitcher(1800);
+        }
+      }
+      const info = await applyWebModelAndEffort(cmd.webModel, '', Boolean(cmd.discover));
       if (info.currentLabel) webModelEl.textContent = `[${info.currentLabel}]`;
       statusEl.textContent = isDiscoverOnly
-        ? `✅ 已同步 ${info.availableModels.length} 个网页端模型`
-        : `✅ 网页模型已切为: ${info.currentLabel || '默认'}`;
+        ? `✅ 已同步 ${info.availableModels.length} 个任务模式模型`
+        : `✅ 网页模型已切为: ${info.currentLabel || '默认'}${taskModeRes.active ? ' · 任务模式' : ''}`;
       dotEl.style.background = '#22c55e';
       try {
         keepalivePort?.postMessage({ modelLabel: info.currentLabel });
@@ -1871,6 +2273,47 @@
         // 先确认收到，服务端据此判断「浏览器接到了任务」，否则 45s 后会重新派发
         bridgeRequest('POST', '/browser/report', { requestId: reqId, step, status: 'accepted' }).catch(() => {});
 
+        // 新会话隔离校验：若命令要求 newChat=true 而当前页签仍残留旧对话，先主动点击「新对话」清空；仍未清空则报错由服务端重开独立页签
+        if (cmd.newChat) {
+          const hasDirtyChat = () =>
+            Boolean(extractChatIdFromHref(window.location.href)) ||
+            countUserQueries() > 0 ||
+            getModelResponseNodes().length > 0;
+          if (hasDirtyChat()) {
+            const newChatBtn = findNewChatTrigger();
+            if (newChatBtn) {
+              simulateClick(newChatBtn);
+            }
+            const clearEnd = Date.now() + 4500;
+            while (hasDirtyChat() && Date.now() < clearEnd) {
+              await new Promise((r) => setTimeout(r, 240));
+            }
+            if (hasDirtyChat()) {
+              reportWithRetry({
+                requestId: reqId,
+                step,
+                status: 'error',
+                retryable: true,
+                error: '目标页签仍残留旧对话内容，未完成新会话隔离（将自动重试）',
+              });
+              return;
+            }
+          }
+        } else if (cmd.webChatUrl) {
+          const expectCid = extractChatIdFromHref(cmd.webChatUrl);
+          const actualCid = extractChatIdFromHref(window.location.href);
+          if (expectCid && actualCid && actualCid !== expectCid) {
+            reportWithRetry({
+              requestId: reqId,
+              step,
+              status: 'error',
+              retryable: true,
+              error: `当前页签会话 (${actualCid}) 与目标历史会话 (${expectCid}) 不一致，已阻止串话并重试`,
+            });
+            return;
+          }
+        }
+
         // 上一条回复还在生成或深度思考时先等它结束，避免把新消息塞进正在流式/思考中的输入框
         const busyEnd = Date.now() + 90000;
         while ((isGeminiWebStreaming() || isGeminiThinking(-1)) && Date.now() < busyEnd) {
@@ -1883,12 +2326,37 @@
           await new Promise((r) => setTimeout(r, 250));
         }
 
-        if (cmd.webModel || cmd.webEffort) {
-          const info = await applyWebModelAndEffort(cmd.webModel, cmd.webEffort, false);
+        // 严格顺序：先切到「任务」页签 → 等任务模式输入框与模型下拉稳定 → 再切目标模型（任务模式无 effort 档位）
+        const wantTaskMode = cmd.webTaskMode !== false;
+        let taskModeSwitched = false;
+        if (wantTaskMode) {
+          const preTask = await ensureWebTaskMode(true);
+          if (preTask.switched) {
+            taskModeSwitched = true;
+            await new Promise((r) => setTimeout(r, 260));
+            await waitForComposerModelSwitcher(1800);
+          }
+        }
+        if (cmd.webModel) {
+          const info = await applyWebModelAndEffort(cmd.webModel, wantTaskMode ? '' : cmd.webEffort, false);
           if (info.currentLabel) webModelEl.textContent = `[${info.currentLabel}]`;
         }
         if (document.querySelector('.cdk-overlay-backdrop')) {
           closeAnyOpenOverlay();
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        if (wantTaskMode) {
+          const postTask = await ensureWebTaskMode(true);
+          if (postTask.switched) {
+            taskModeSwitched = true;
+            await new Promise((r) => setTimeout(r, 200));
+            if (cmd.webModel) {
+              const info2 = await applyWebModelAndEffort(cmd.webModel, '', false);
+              if (info2.currentLabel) webModelEl.textContent = `[${info2.currentLabel}]`;
+            }
+          }
+        }
+        if (taskModeSwitched) {
           await new Promise((r) => setTimeout(r, 120));
         }
 
@@ -1898,12 +2366,16 @@
           baselineCount > 0 ? extractResponseMarkdown(baselineNodes[baselineCount - 1]) : '';
         const baselineChatId = extractChatIdFromHref(window.location.href);
         const baselineSidebarChatId = baselineChatId ? '' : getSelectedSidebarChatId();
+        const expectedChatId = !cmd.newChat && cmd.webChatUrl ? extractChatIdFromHref(cmd.webChatUrl) : '';
 
         activeWatchState = {
           reqId,
           step,
           cmdKey,
           prompt: String(cmd.prompt || ''),
+          promptMeta: buildPromptMatchMeta(cmd.prompt, cmd.shortSid || ''),
+          newChat: Boolean(cmd.newChat),
+          boundChatId: expectedChatId || (!cmd.newChat ? baselineChatId : ''),
           resendTried: false,
           baselineCount,
           baselineLastText,
@@ -1917,6 +2389,7 @@
           startedAt: Date.now(),
           lastChangeAt: 0,
           lastHeartbeatAt: 0,
+          lastApprovalHeartbeatAt: 0,
           baselineUserCount: countUserQueries(),
           sent: false,
           mcpInFlight: false,
@@ -2022,60 +2495,6 @@
     });
   }
 
-  async function executePromptOnLocal(taskText) {
-    if (!taskText || isBridgeBusy || activeWatchState) return;
-    isBridgeBusy = true;
-    dotEl.style.background = '#eab308';
-    statusEl.textContent = `⏳ 本地执行中 (${localEngine === 'local-tool' ? '0额度工具' : 'AGY'}): ${taskText.slice(0, 50)}...`;
-
-    try {
-      const res = await bridgeRequest('POST', '/ask', {
-        prompt: taskText,
-        engine: localEngine,
-      });
-      dotEl.style.background = '#22c55e';
-
-      const toolSummary =
-        Array.isArray(res.tools) && res.tools.length
-          ? `（已执行 ${res.tools.length} 个工具: ${res.tools.map((t) => t.name || t.tool).join(', ')}）`
-          : '';
-      statusEl.textContent = `✅ 本地执行完成 ${toolSummary}，已回填网页`;
-
-      const replyMsg = [
-        `[Local Tool Results] ${toolSummary}`,
-        '```text',
-        String(res.reply || '').slice(0, 16000),
-        '```',
-        '请根据以上真实结果继续下一步；若已完成全部任务，请直接给出最终回答（不要再输出 local-tool 块）。',
-      ].join('\n');
-      await sendTextToGeminiWeb(replyMsg);
-    } catch (err) {
-      dotEl.style.background = '#ef4444';
-      statusEl.textContent = `❌ 失败: ${err.message}`;
-    } finally {
-      isBridgeBusy = false;
-    }
-  }
-
-  box.querySelector('#agwb-btn-boot').onclick = async () => {
-    try {
-      const res = await bridgeRequest('GET', '/protocol');
-      await sendTextToGeminiWeb(res?.protocol || BOOT_PROMPT);
-    } catch (_) {
-      await sendTextToGeminiWeb(BOOT_PROMPT);
-    }
-  };
-  box.querySelector('#agwb-btn-run').onclick = () => {
-    const task = extractLatestAgentTask();
-    if (!task) return alert('当前页面未找到 json:local-tool 或 # @local-agent 代码块');
-    lastExecutedHash = task;
-    executePromptOnLocal(task);
-  };
-  box.querySelector('#agwb-btn-sel').onclick = () => {
-    const sel = String(window.getSelection() || '').trim();
-    if (!sel) return alert('请先在网页上用鼠标选中一段文字');
-    executePromptOnLocal(sel);
-  };
   box.querySelector('#agwb-btn-stop').onclick = async () => {
     try {
       const stopBtn = findStopButton();
@@ -2187,7 +2606,6 @@
       isHandlingSendCommand ||
       !isManagedByBridge ||
       isUsagePage() ||
-      isBridgeBusy ||
       activeWatchState ||
       isGeminiWebStreaming() ||
       isGeminiThinking(-1)
@@ -2197,6 +2615,11 @@
     if (!findWebModelSwitcherBtn()) return;
     initialModelsDiscovered = true;
     try {
+      const taskRes = await ensureWebTaskMode(true);
+      if (taskRes.switched) {
+        await new Promise((r) => setTimeout(r, 260));
+        await waitForComposerModelSwitcher(1800);
+      }
       const info = await applyWebModelAndEffort('', '', true);
       if (info.currentLabel) webModelEl.textContent = `[${info.currentLabel}]`;
       if (info.availableModels?.length || info.currentLabel) {
@@ -2245,7 +2668,7 @@
         const toolStr = lastTool ? `🔧 ${lastTool.title || lastTool.name}` : '思考中...';
         statusEl.textContent = `⏳ 执行中 (${st.elapsedSec}s) | ${toolStr}`;
         return;
-      } else if (!isBridgeBusy && !activeWatchState) {
+      } else if (!activeWatchState) {
         dotEl.style.background = '#22c55e';
         if (
           statusEl.textContent.startsWith('正在连接') ||
@@ -2256,24 +2679,8 @@
       }
     } catch {
       dotEl.style.background = '#ef4444';
-      if (!isBridgeBusy) {
-        statusEl.textContent = '❌ 未连接本地 127.0.0.1:18765 (请运行 start-bridge.ps1)';
-      }
+      statusEl.textContent = '❌ 未连接本地 127.0.0.1:18765 (请运行 start-bridge.ps1)';
       return;
-    }
-
-    if (!autoLoop || isBridgeBusy || activeWatchState || isGeminiWebStreaming()) return;
-    const candidate = extractLatestAgentTask();
-    if (!candidate || candidate === lastExecutedHash) return;
-
-    if (candidate !== stableCandidateHash) {
-      stableCandidateHash = candidate;
-      stableCandidateSince = Date.now();
-      return;
-    }
-    if (Date.now() - stableCandidateSince >= 1500) {
-      lastExecutedHash = candidate;
-      executePromptOnLocal(candidate);
     }
   }, 1500);
 })();
