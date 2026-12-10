@@ -4,30 +4,36 @@
   <img src="media/icon.png" width="112" alt="ZeroG Code" />
 </p>
 
-本仓库提供 **ZeroG Code** 的预打包发布产物与全栈一键部署工具 —— **ZeroG Code** 是一款面向 VS Code / Cursor 的 Claude Code 风格多标签 AI 编程工作区，基于 **Antigravity CLI（`agy acp`）** 驱动，并深度集成 **Gemini Web Bridge**，实现本地 CLI 与浏览器端 Gemini 的无缝双通道协同与零额外额度本地工具闭环。
+本仓库提供 **ZeroG Code** 的预打包发布产物与全栈一键部署/升级工具 —— **ZeroG Code** 是一款面向 VS Code / Cursor 的 Claude Code 风格多标签 AI 编程工作区，原生支持 **Antigravity CLI（`agy acp`）** 与 **Hermes Agent（`hermes acp`）** 双 CLI 引擎，并深度集成 **Gemini Web Bridge**，实现本地双 CLI 与浏览器端 Gemini 的无缝多通道协同。
 
-> **免责声明**：本项目为**非官方**社区插件，与 Google 无隶属关系，亦未获其官方背书。文中提及的 “Antigravity” 仅用于说明与 Antigravity CLI（`agy`）的兼容性。
+> **免责声明**：本项目为**非官方**社区插件，与 Google / Nous Research 无隶属关系，亦未获其官方背书。文中提及的“Antigravity”“Hermes”仅用于说明与对应 CLI 的 ACP 协议兼容性。
 >
-> 发布仓库：[https://github.com/Orinpl/ZeroG-Code-release](https://github.com/Orinpl/ZeroG-Code-release) · 完整部署指南：[**DEPLOY.md**](DEPLOY.md) · 更新日志：[**CHANGELOG.md**](CHANGELOG.md)
+> 发布仓库：[https://github.com/Orinpl/ZeroG-Code-release](https://github.com/Orinpl/ZeroG-Code-release) · 完整部署与升级指南：[**DEPLOY.md**](DEPLOY.md) · 更新日志：[**CHANGELOG.md**](CHANGELOG.md)
 
 ---
 
-## 最新版本（`v0.7.33`）
+## 最新版本（`v0.7.40`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.33.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.33` |
+| `dist/zerog-code-0.7.40.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.40` |
 | `dist/zerog-code-chrome-extension-2.8.4.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.8.4` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
 | `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 网关（`server.mjs`、`mcpGateway.mjs` 动态 Harness 指令、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.3.0` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 纯原生 MCP 编排/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.4` |
-| `skills/zerog-code-deploy/` | 全栈基础部署 Skill 与一键安装脚本（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.33` |
-| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与校验 Skill（VPS Relay v1.3.0 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.33` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.33` |
+| `skills/zerog-code-deploy/` | 全栈部署、`-UpdateOnly` 升级与 `-ConfigureHermes` 调优 Skill（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.40` |
+| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与校验 Skill（VPS Relay v1.3.0 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.40` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.40` |
 
 ---
 
 ## 核心特性
+
+- **AGY + Hermes 双 CLI 引擎、SQLite 秒开历史与原生双向会话库转换（`v0.7.34`–`v0.7.40`）**：
+  - **Hermes 常驻预热 & SQLite 首屏秒开**：内置常驻 `hermes acp` 与单槽 Standby 预热会话（`agyTabs.hermesKeepAlive`）；打开历史 Hermes 会话直接只读本地 `state.db`（~15–25 ms）秒出完整气泡并后台静默附着 ACP，附带确定性 `zerog-vscode` MCP 指纹（VS Code 重载不再触发 Hermes 重启全部 Editor MCP）、120 ms 本地 HTTP MCP 探活跳过死端口、以及 `session_busy` 自动降级恢复。
+  - **原生双向 AGY ↔ Hermes 会话库同步**：彻底移除旧版上下文注入式桥接，直接互相写入原生数据库（AGY trajectory Protobuf `.db` ↔ Hermes Gateway `session.mutate(import)`），0 Token 消耗、立刻渲染多轮气泡、重载不丢，并保持 AGY / Hermes 历史会话列表、`/usage` 额度（含独立 Google AI Ultra 月度池卡片）与 6 窗口 `/tokenpanel` TPS 计量严格隔离。
+  - **统一 Rules / Skills 分发、审批治理与一键调优**：`agyTabs.syncHarnessRulesAndSkills` 自动向 AGY 与 Hermes 分发同一套规则与技能；内置 `hermesDefaultMode`、`hermesApprovalMode`（实时写入 `approvals.mode`）、`hermesYoloMode`，并在部署脚本中新增 `-ConfigureHermes` / `--configure-hermes` 一键写入 Google AI Ultra 高速配置与 MCP 失效路径预检。
+  - **`agy` v1.5.26–v1.5.27 ACP 对齐 & 滚动层自愈**：支持音频/视频/PDF 多模态附件直传、单进程原生 ACP HTTP MCP、Client Eager Tool Schema 预热（`agyTabs.acpEagerMcpServers`），以及 Webview 滚动卡顿自动自愈与流式思考帧合并。
 
 - **纯原生 Web MCP、Gemini 网页「任务」模式默认自动切换与代码链接直跳（`v0.7.30`–`v0.7.33` / Chrome 拓展 `v2.8.4`）**：
   - **MCP 工具集成完整 Harness 能力**：`get_context(kind="bootstrap")` 一次调用下发常驻规则正文、3 路智能路由命中的 `SKILL.md`、精简技能目录、记忆与模式约束；Remote Relay 动态透传 `MCP_INSTRUCTIONS`；在原生 MCP 执行链路中集成重复调用防死循环拦截、失败熔断与运行中 `⚡ Steer` 实时注入，并强化多标签页 `Mcp-Session-Id` 会话隔离与回复完整性（修复偶发回复截断）。
@@ -55,31 +61,31 @@
 
 ---
 
-## 快速安装
+## 快速安装与升级
 
-### 方式 1：一键全栈部署（推荐）
+### 方式 1：一键全栈部署 / 升级（推荐）
 
-克隆本仓库后，在仓库根目录执行对应平台脚本（会自动检测/补装 `agy` CLI、安装 VSIX 插件、部署并启动本地 Web Bridge、注册 MCP）：
+克隆本仓库后，在仓库根目录执行对应平台脚本（会自动检测/补装 `agy` CLI、安装 VSIX 插件、部署并启动本地 Web Bridge、注册 MCP，并可选一键优化 Hermes Agent 配置）：
 
 **Windows (PowerShell)：**
 ```powershell
-# 部署到 VS Code
-powershell -ExecutionPolicy Bypass -File .\skills\zerog-code-deploy\scripts\deploy.ps1 -UsePrebuilt -InstallSkill -OpenChromeExt
+# 全新全栈部署到 VS Code 与 Cursor（+ Hermes Google AI Ultra 性能优化）
+powershell -ExecutionPolicy Bypass -File .\skills\zerog-code-deploy\scripts\deploy.ps1 -Editor code,cursor -UsePrebuilt -InstallSkill -ConfigureHermes -OpenChromeExt
 
-# 同时部署到 VS Code 与 Cursor
-powershell -ExecutionPolicy Bypass -File .\skills\zerog-code-deploy\scripts\deploy.ps1 -Editor code,cursor -UsePrebuilt -InstallSkill -OpenChromeExt
+# 已有环境一键更新升级（拉取最新代码 + 升级插件/Web Bridge/Chrome 拓展/Skill，保留全部用户配置）
+powershell -ExecutionPolicy Bypass -File .\skills\zerog-code-deploy\scripts\deploy.ps1 -UpdateOnly -UsePrebuilt -Editor code,cursor
 ```
 
 **macOS / Linux：**
 ```bash
-# 部署到 VS Code
-./skills/zerog-code-deploy/scripts/deploy.sh --install-skill --open-chrome-ext
+# 全新全栈部署到 VS Code 与 Cursor（+ Hermes 优化）
+./skills/zerog-code-deploy/scripts/deploy.sh --editor code,cursor --install-skill --configure-hermes --open-chrome-ext
 
-# 同时部署到 VS Code 与 Cursor
-./skills/zerog-code-deploy/scripts/deploy.sh --editor code,cursor --install-skill --open-chrome-ext
+# 已有环境一键更新升级
+./skills/zerog-code-deploy/scripts/deploy.sh --update-only --editor code,cursor
 ```
 
-随后完成一次性 Chrome 拓展加载：
+随后完成一次性 Chrome 拓展加载（升级时点 **刷新 ↻** 即可）：
 1. 打开 Chrome 访问 `chrome://extensions/` 并开启右上角 **开发者模式**。
 2. 点击 **加载已解压的扩展程序** → 选择 `%USERPROFILE%\.gemini\web-bridge\chrome-extension`（macOS / Linux 为 `~/.gemini/web-bridge/chrome-extension`）。
 3. 在浏览器登录 `https://gemini.google.com`。
@@ -87,9 +93,9 @@ powershell -ExecutionPolicy Bypass -File .\skills\zerog-code-deploy\scripts\depl
 
 ### 方式 2：AI Agent 自动部署
 
-- **全栈基础安装**：将 `skills/zerog-code-deploy/` 复制到 `~/.gemini/config/skills/zerog-code-deploy`（或 `~/.claude/skills/zerog-code-deploy`），然后直接对你的 AI Agent 说 **“部署 ZeroG Code”** 即可自动完成全链路安装与校验。
+- **全栈安装 / 升级 / Hermes 调优**：将 `skills/zerog-code-deploy/` 复制到 `~/.gemini/config/skills/zerog-code-deploy`（或 `~/.claude/skills/zerog-code-deploy`），然后直接对你的 AI Agent 说 **“部署 ZeroG Code（含 Hermes 优化）”** 或 **“升级 ZeroG Code 插件”** 即可自动完成全链路安装与校验。
 - **Native Web MCP 网关部署**：将 `skills/zerog-code-webmcp-deploy/` 复制到 `~/.gemini/config/skills/zerog-code-webmcp-deploy`（运行 `deploy.ps1 -InstallSkill` / `deploy.sh --install-skill` 会自动一并安装），然后对 AI 说 **“部署 ZeroG Web MCP”**，按引导完成自建 VPS Relay v1.3.0 + HTTPS + 本机反向隧道 + Gemini Custom App OAuth 绑定与端到端校验。
 
 ### 方式 3：手动离线安装
 
-完整的分步离线安装步骤、环境校验命令与常见问题排查请参阅 [**DEPLOY.md**](DEPLOY.md)。
+完整的分步离线安装步骤、插件升级流程、Hermes 调优说明、环境校验命令与常见问题排查请参阅 [**DEPLOY.md**](DEPLOY.md)。

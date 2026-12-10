@@ -118,42 +118,109 @@ function readWorkspaceMcpServers(cwd) {
   return merged;
 }
 
-/** Convert workspace MCP servers into ACP `session/new` `mcpServers` array format. */
-function buildAcpSessionMcpServers(cwd) {
+/** Convert a single MCP server config object into an ACP `session/new` stdio or native HTTP server entry. */
+function specToAcpMcpEntry(name, spec, bridgePath, options = {}) {
+  if (!spec || typeof spec !== 'object' || spec.disabled) return null;
+  const httpUrl = spec.url || spec.serverUrl || '';
+  if (httpUrl && /^https?:\/\//i.test(httpUrl) && !spec.command) {
+    if (options && options.nativeHttp) {
+      const headers = [];
+      if (spec.headers && typeof spec.headers === 'object') {
+        for (const [hk, hv] of Object.entries(spec.headers)) {
+          headers.push({ name: hk, value: String(hv ?? '') });
+        }
+      }
+      return { type: 'http', name, url: httpUrl, headers };
+    }
+    const args = [bridgePath, httpUrl];
+    if (spec.headers && typeof spec.headers === 'object') {
+      for (const [hk, hv] of Object.entries(spec.headers)) {
+        args.push('--header', `${hk}: ${hv}`);
+      }
+    }
+    return { name, command: 'node', args, env: [] };
+  }
+  if (spec.command) {
+    const envArr = [];
+    if (spec.env && typeof spec.env === 'object') {
+      for (const [ek, ev] of Object.entries(spec.env)) {
+        envArr.push({ name: ek, value: String(ev ?? '') });
+      }
+    }
+    return {
+      name,
+      command: String(spec.command),
+      args: Array.isArray(spec.args) ? spec.args.map(String) : [],
+      env: envArr,
+    };
+  }
+  return null;
+}
+
+/** Fast O(1) check that an ACP MCP entry (stdio executable/script or HTTP URL) is runnable. */
+function isAcpMcpEntryRunnable(entry) {
+  if (!entry) return false;
+  if (entry.type === 'http' || entry.type === 'sse') {
+    return Boolean(entry.url && /^https?:\/\//i.test(String(entry.url).trim()));
+  }
+  if (!entry.command) return false;
+  const cmd = String(entry.command).trim();
+  if (!cmd) return false;
+  const looksAbsPath = (p) => /^[a-zA-Z]:[\\/]/.test(p) || (process.platform !== 'win32' && p.startsWith('/'));
+  if (looksAbsPath(cmd) && !fs.existsSync(cmd)) {
+    return false;
+  }
+  const baseCmd = path.basename(cmd).toLowerCase();
+  const args = Array.isArray(entry.args) ? entry.args : [];
+  if (baseCmd === 'cmd' || baseCmd === 'cmd.exe') {
+    const idx = args.findIndex((a) => /^\/[ck]$/i.test(String(a || '').trim()));
+    const target = idx >= 0 ? String(args[idx + 1] || '').trim().replace(/^"|"$/g, '') : '';
+    if (target && looksAbsPath(target) && !fs.existsSync(target)) {
+      return false;
+    }
+  } else if (['node', 'node.exe', 'python', 'python3', 'python.exe'].includes(baseCmd)) {
+    const firstArg = String(args[0] || '').trim().replace(/^"|"$/g, '');
+    if (firstArg && !firstArg.startsWith('-') && looksAbsPath(firstArg) && !fs.existsSync(firstArg)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Convert MCP servers into ACP `session/new` `mcpServers` array format.
+ * - `agy` natively reads `~/.gemini/config/mcp_config.json`, so `includeGlobal` defaults to false.
+ * - `hermes` does not read `~/.gemini/config/mcp_config.json`, so callers pass `{ includeGlobal: true }`.
+ */
+function buildAcpSessionMcpServers(cwd, options = {}) {
   ensureGlobalHttpBridgeInstalled();
+  const includeGlobal = Boolean(options && options.includeGlobal);
+  const nativeHttp = Boolean(options && options.nativeHttp);
   const globalData = readJsonSafe(getGlobalMcpConfigPath());
   const globalMap = globalData?.mcpServers || {};
   const wsMap = readWorkspaceMcpServers(cwd);
   const bridgePath = getInstalledBridgeScriptPath();
   const result = [];
+  const seen = new Set();
+
+  if (includeGlobal) {
+    for (const [name, spec] of Object.entries(globalMap)) {
+      const entry = specToAcpMcpEntry(name, spec, bridgePath, { nativeHttp });
+      if (entry && !seen.has(name) && isAcpMcpEntryRunnable(entry)) {
+        seen.add(name);
+        result.push(entry);
+      }
+    }
+  }
 
   for (const [name, spec] of Object.entries(wsMap)) {
     if (!spec || spec.disabled) continue;
-    // Skip if already configured globally so agy doesn't duplicate it
-    if (globalMap[name]) continue;
-
-    const httpUrl = spec.url || spec.serverUrl || '';
-    if (httpUrl && /^https?:\/\//i.test(httpUrl)) {
-      const args = [bridgePath, httpUrl];
-      if (spec.headers && typeof spec.headers === 'object') {
-        for (const [hk, hv] of Object.entries(spec.headers)) {
-          args.push('--header', `${hk}: ${hv}`);
-        }
-      }
-      result.push({ name, command: 'node', args, env: [] });
-    } else if (spec.command) {
-      const envArr = [];
-      if (spec.env && typeof spec.env === 'object') {
-        for (const [ek, ev] of Object.entries(spec.env)) {
-          envArr.push({ name: ek, value: String(ev ?? '') });
-        }
-      }
-      result.push({
-        name,
-        command: String(spec.command),
-        args: Array.isArray(spec.args) ? spec.args.map(String) : [],
-        env: envArr,
-      });
+    // Skip if already included or configured globally (so agy doesn't duplicate it)
+    if (seen.has(name) || (!includeGlobal && globalMap[name])) continue;
+    const entry = specToAcpMcpEntry(name, spec, bridgePath, { nativeHttp });
+    if (entry && isAcpMcpEntryRunnable(entry)) {
+      seen.add(name);
+      result.push(entry);
     }
   }
   return result;

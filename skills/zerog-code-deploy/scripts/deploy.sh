@@ -2,7 +2,18 @@
 # macOS / Linux counterpart of deploy.ps1:
 # Node.js check -> Antigravity CLI (agy) check & auto-install -> install prebuilt VSIX
 # -> deploy & start local Web Bridge (~/.gemini/web-bridge) + Chrome MV3 extension
-# -> register gemini-web-agent MCP -> verify agy sign-in & Chrome extension connection.
+# -> register gemini-web-agent MCP -> optional Hermes Agent fast-config optimization
+# -> verify agy sign-in, Hermes status & Chrome extension connection.
+#
+# Flags:
+#   --repo-dir <path>            Explicit repo path
+#   --auto-clone                 Clone ZeroG-Code-release if repo not found
+#   --editor <code,cursor>       Target editor CLI(s), default: code
+#   --update-only                Upgrade flow (git pull --ff-only if clean, update VSIX/bridge/skills, skip auth check)
+#   --configure-hermes           Apply verified Google AI Ultra + fast auxiliary model profile via `hermes config set`
+#   --hermes-default-model <id>  Default Hermes model when --configure-hermes is set (default: gemini-4-neon)
+#   --skip-hermes                Skip Hermes Agent detection/config checks
+#   --no-install-agy / --skip-auth-check / --skip-vscode / --skip-web-bridge / --skip-mcp / --install-skill / --open-chrome-ext
 #
 # Exit codes:
 #   0 = ok, 1 = Node.js (>=18) missing, 2 = agy missing or auto-install failed,
@@ -15,6 +26,10 @@ REPO_DIR=""
 AUTO_CLONE=0
 EDITOR="code"
 NO_INSTALL_AGY=0
+UPDATE_ONLY=0
+CONFIGURE_HERMES=0
+HERMES_DEFAULT_MODEL="gemini-4-neon"
+SKIP_HERMES=0
 SKIP_AUTH_CHECK=0
 SKIP_VSCODE=0
 SKIP_WEB_BRIDGE=0
@@ -49,6 +64,10 @@ while [ "$#" -gt 0 ]; do
     --auto-clone) AUTO_CLONE=1; shift ;;
     --editor) EDITOR="${2:-}"; shift 2 ;;
     --no-install-agy) NO_INSTALL_AGY=1; shift ;;
+    --update-only) UPDATE_ONLY=1; SKIP_AUTH_CHECK=1; INSTALL_SKILL=1; shift ;;
+    --configure-hermes) CONFIGURE_HERMES=1; shift ;;
+    --hermes-default-model) HERMES_DEFAULT_MODEL="${2:-gemini-4-neon}"; shift 2 ;;
+    --skip-hermes) SKIP_HERMES=1; shift ;;
     --skip-auth-check) SKIP_AUTH_CHECK=1; shift ;;
     --skip-vscode) SKIP_VSCODE=1; shift ;;
     --skip-web-bridge) SKIP_WEB_BRIDGE=1; shift ;;
@@ -56,7 +75,7 @@ while [ "$#" -gt 0 ]; do
     --install-skill) INSTALL_SKILL=1; shift ;;
     --open-chrome-ext) OPEN_CHROME_EXT=1; shift ;;
     -h|--help)
-      sed -n '2,12p' "${BASH_SOURCE[0]}"
+      sed -n '2,22p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *) fail "Unknown argument: $1" 7 ;;
@@ -99,6 +118,19 @@ if [ -z "$RESOLVED_REPO" ]; then
   fi
 fi
 ok "repo: $RESOLVED_REPO"
+
+if [ "$UPDATE_ONLY" = "1" ] && [ -d "$RESOLVED_REPO/.git" ] && command -v git >/dev/null 2>&1; then
+  if [ -z "$(git -C "$RESOLVED_REPO" status --porcelain 2>/dev/null || true)" ]; then
+    info 'Checking remote updates (git pull --ff-only)...'
+    if PULL_OUT="$(git -C "$RESOLVED_REPO" pull --ff-only 2>&1)"; then
+      ok "repo updated: $(printf '%s' "$PULL_OUT" | tr '\n' ' ')"
+    else
+      warn "git pull --ff-only skipped (offline or diverged): $PULL_OUT"
+    fi
+  else
+    info 'Repo has local modifications; skipping git pull and deploying local files.'
+  fi
+fi
 
 # ── 1. Node.js >= 18 ────────────────────────────────────────
 command -v node >/dev/null 2>&1 || fail "Node.js (>= 18) is required. Install via: brew install node" 1
@@ -293,6 +325,26 @@ json.mcpServers["gemini-web-agent"]={command:"node",args:[server],env:{WEB_BRIDG
 fs.writeFileSync(cfg,JSON.stringify(json,null,2));
 ' "$MCP_CFG" "$BRIDGE_DST/mcp-server.mjs" || fail "Failed to register MCP server in $MCP_CFG" 6
   ok "MCP server registered: gemini-web-agent -> $MCP_CFG"
+
+  node -e '
+const fs=require("fs");
+try{
+  const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+  for(const [k,v] of Object.entries(j.mcpServers||{})){
+    if(!v||v.disabled===true)continue;
+    if(v.command&&v.command.startsWith("/")&&!fs.existsSync(v.command)){
+      console.log(`[WARN] MCP '\''${k}'\'' command missing (${v.command}) - set disabled:true to avoid 15s Hermes timeouts`);
+      continue;
+    }
+    for(const a of (Array.isArray(v.args)?v.args:[])){
+      if(typeof a==="string"&&a.startsWith("/")&&/\.(js|mjs|cjs|py|sh)$/.test(a)&&!fs.existsSync(a)){
+        console.log(`[WARN] MCP '\''${k}'\'' target missing (${a}) - set disabled:true to avoid 15s Hermes discovery stalls`);
+        break;
+      }
+    }
+  }
+}catch{}
+' "$MCP_CFG" || true
 fi
 
 # ── 6. Optional: install ZeroG Code Skills ──────────────────
@@ -312,6 +364,81 @@ $HOME/.claude/skills/$skill_name"
 $TARGETS
 EOF
   done
+fi
+
+# ── 6b. Hermes Agent detection & performance optimization ───
+find_hermes() {
+  if command -v hermes >/dev/null 2>&1; then
+    command -v hermes
+    return 0
+  fi
+  for candidate in "$HOME/.local/bin/hermes" "$HOME/.hermes/bin/hermes" "/usr/local/bin/hermes" "/opt/homebrew/bin/hermes"; do
+    [ -x "$candidate" ] && { echo "$candidate"; return 0; }
+  done
+  return 1
+}
+
+if [ "$SKIP_HERMES" != "1" ]; then
+  HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
+  HERMES_BIN="$(find_hermes || true)"
+  if [ -z "$HERMES_BIN" ]; then
+    if [ "$CONFIGURE_HERMES" = "1" ]; then
+      warn 'Hermes Agent CLI not detected - skipping --configure-hermes. Install Hermes Agent first if you want dual AGY + Hermes support.'
+    else
+      info 'Hermes Agent not installed (optional dual-CLI engine; AGY & Gemini Web work without it).'
+    fi
+  else
+    ok "hermes detected: $HERMES_BIN"
+    HERMES_CFG="$HERMES_HOME_DIR/config.yaml"
+    if [ "$CONFIGURE_HERMES" = "1" ]; then
+      [ -d "$HERMES_HOME_DIR/plugins/google" ] || warn "Hermes 'google' provider plugin not found under $HERMES_HOME_DIR/plugins/google. Run 'hermes auth add google-ai-ultra' after installing it."
+      info "Applying verified Hermes performance profile via official 'hermes config set' (default model: $HERMES_DEFAULT_MODEL)..."
+      HERMES_CFG_FAIL=0
+      for pair in \
+        "model.provider=google-ai-ultra" \
+        "model.default=$HERMES_DEFAULT_MODEL" \
+        "model.base_url=https://generativelanguage.googleapis.com/v1beta" \
+        "approvals.mode=smart" \
+        "compression.prepare_ahead=true" \
+        "auxiliary.approval.provider=google-ai-ultra" \
+        "auxiliary.approval.model=gemini-3.5-flash-lite" \
+        "auxiliary.approval.reasoning_effort=none" \
+        "auxiliary.vision.provider=google-ai-ultra" \
+        "auxiliary.vision.model=gemini-4-hydrogen" \
+        "auxiliary.vision.reasoning_effort=low" \
+        "auxiliary.title_generation.provider=google-ai-ultra" \
+        "auxiliary.title_generation.model=gemini-3.5-flash-lite" \
+        "auxiliary.title_generation.reasoning_effort=none" \
+        "auxiliary.memory_query_rewrite.provider=google-ai-ultra" \
+        "auxiliary.memory_query_rewrite.model=gemini-3.5-flash-lite" \
+        "auxiliary.compression.provider=google-ai-ultra" \
+        "auxiliary.compression.model=gemini-4-hydrogen" \
+        "auxiliary.compression.reasoning_effort=low" \
+        "auxiliary.background_review.enabled=true" \
+        "auxiliary.background_review.provider=google-ai-ultra" \
+        "auxiliary.background_review.model=gemini-4-hydrogen" \
+        "auxiliary.background_review.reasoning_effort=low"
+      do
+        k="${pair%%=*}"
+        v="${pair#*=}"
+        if ! "$HERMES_BIN" config set "$k" "$v" >/dev/null 2>&1; then
+          warn "hermes config set $k $v failed"
+          HERMES_CFG_FAIL=$((HERMES_CFG_FAIL + 1))
+        fi
+      done
+      if [ "$HERMES_CFG_FAIL" = "0" ]; then
+        ok "Hermes performance profile applied (google-ai-ultra / $HERMES_DEFAULT_MODEL + flash-lite approval/titles + hydrogen compression/vision/review + prepare_ahead)"
+      else
+        warn "Hermes performance profile finished with $HERMES_CFG_FAIL warning(s); run 'hermes config check' to inspect."
+      fi
+    elif [ -f "$HERMES_CFG" ]; then
+      if grep -Eq '^[[:space:]]*provider:[[:space:]]*nous\b' "$HERMES_CFG" || ! grep -q 'gemini-3.5-flash-lite' "$HERMES_CFG" || ! grep -q 'prepare_ahead:[[:space:]]*true' "$HERMES_CFG"; then
+        info 'Hermes config can be accelerated for Google AI Ultra - re-run with --configure-hermes to optimize model/approval/compression/vision routes.'
+      else
+        ok 'Hermes config already uses optimized Google AI Ultra auxiliary routes'
+      fi
+    fi
+  fi
 fi
 
 # ── 7. Chrome extension check & agy sign-in verification ────
