@@ -54,12 +54,35 @@ import {
 } from './harness/subagentRoles.mjs';
 import {
   snapshotBeforeWrite,
+  listFileSnapshots,
+  restoreFileSnapshot,
   movePathToTrash,
   appendSafetyAudit,
   startBackgroundJob,
   getBackgroundJob,
+  waitForBackgroundJob,
+  killBackgroundJob,
+  writeBackgroundJobStdin,
   listBackgroundJobs,
 } from './harness/safetyStore.mjs';
+import {
+  applySmartPatch,
+  recordReadBaseline,
+  markWriteBaseline,
+  evaluateWriteBaseline,
+  countMergeConflictBlocks,
+  suggestSimilarFiles,
+  tryExtractStructuredDocument,
+  prepareMediaForMcp,
+  capturePreWriteDiagnostics,
+  collectPostWriteDiagnostics,
+} from './harness/patchEngine.mjs';
+import { executeProgrammaticScript } from './harness/scriptRunner.mjs';
+import {
+  runSessionSearch,
+  runHarnessLearn,
+  runLocalHermesSubagentFallback,
+} from './harness/sessionSearch.mjs';
 import { createMcpRelayClient } from './harness/mcpRelayClient.mjs';
 
 const SERVER_STARTED_AT = Date.now();
@@ -73,6 +96,13 @@ function requiresAskModeApproval(toolName, args = {}, execContext = {}) {
   const mode = normalizeUiMode(execContext.parentTask.uiMode || execContext.uiMode);
   if (mode !== 'default') return false;
   if (toolName === 'edit_file' || toolName === 'write_file' || toolName === 'delete_file' || toolName === 'mcp_call') return true;
+  if (toolName === 'undo_edit' && !args.listOnly) return true;
+  if (toolName === 'execute_script' && args.allowWrites === true) return true;
+  if (toolName === 'harness_learn' && String(args.action || '').trim().toLowerCase() !== 'skill_list_staged') return true;
+  if (toolName === 'job_output') {
+    const act = String(args.action || 'poll').trim().toLowerCase();
+    if (act === 'kill' || act === 'write') return true;
+  }
   if (toolName === 'run_command') {
     const cmd = String(args.command || args.CommandLine || '').trim();
     return !/^(git\s+(status|log|diff|branch|show)|ls|dir|pwd|cat|type|head|tail|Get-ChildItem|Get-Content|Select-String|Test-Path|node\s+--check)\b/i.test(cmd);
@@ -229,8 +259,8 @@ function stripAnsiCodes(raw) {
   return String(raw || '').replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '');
 }
 
-function sanitizeToolOutputForWeb(raw) {
-  let s = normalizeHomePathsInText(stripAnsiCodes(raw));
+function sanitizePlainSegmentForWeb(seg) {
+  let s = normalizeHomePathsInText(stripAnsiCodes(seg));
   s = s.replace(
     /\b(figd_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,}|xox[baprs]-[A-Za-z0-9-]{12,})/g,
     (m) => m.slice(0, 5) + '[REDACTED]'
@@ -240,6 +270,19 @@ function sanitizeToolOutputForWeb(raw) {
     '$1<REDACTED>$3'
   );
   return s;
+}
+
+function sanitizeToolOutputForWeb(raw) {
+  const str = String(raw || '');
+  if (!str.includes('<base64_media')) {
+    return sanitizePlainSegmentForWeb(str);
+  }
+  const preserved = [];
+  const masked = str.replace(/<base64_media\b[^>]*>[\s\S]*?<\/base64_media>/g, (block) => {
+    const idx = preserved.push(block) - 1;
+    return `\x00ZEROG_B64_BLOCK_${idx}\x00`;
+  });
+  return sanitizePlainSegmentForWeb(masked).replace(/\x00ZEROG_B64_BLOCK_(\d+)\x00/g, (_, i) => preserved[Number(i)] || '');
 }
 
 function isRuleDocPath(filePath, workCwd = '', globalRulesDir = DEFAULT_RULES_DIR) {
@@ -510,25 +553,187 @@ function loadMcpServersConfig() {
   }
 }
 
+const liveMcpToolsCache = new Map(); // serverName -> { at, tools: [{ name, description, inputSchema }] }
+
+async function fetchLiveMcpServerTools(serverName, spec, timeoutMs = 4500) {
+  const cached = liveMcpToolsCache.get(serverName);
+  if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.tools;
+
+  const initPayload = {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'zerog-web-bridge', version: '2.8' } },
+  };
+  const listPayload = { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} };
+  const httpUrl = spec._bridgeUrl || spec.serverUrl || spec.url || '';
+
+  let tools = [];
+  try {
+    if (httpUrl) {
+      let sid = '';
+      const post = async (bodyObj) => {
+        const r = await fetch(httpUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            ...(sid ? { 'mcp-session-id': sid } : {}),
+          },
+          body: JSON.stringify(bodyObj),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        const nextSid = r.headers.get('mcp-session-id');
+        if (nextSid) sid = nextSid;
+        return parseJsonOrSse(await r.text(), r.headers.get('content-type') || '');
+      };
+      await post(initPayload).catch(() => null);
+      await post({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }).catch(() => null);
+      const res = await post(listPayload);
+      if (Array.isArray(res?.result?.tools)) tools = res.result.tools;
+    } else if (spec.command) {
+      tools = await new Promise((resolve) => {
+        let done = false;
+        let buf = '';
+        let child;
+        try {
+          child = spawn(spec.command, Array.isArray(spec.args) ? spec.args : [], {
+            stdio: ['pipe', 'pipe', 'ignore'],
+            windowsHide: true,
+            env: { ...process.env, ...(spec.env || {}) },
+          });
+        } catch (_) {
+          return resolve([]);
+        }
+        const finish = (arr) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try { child.kill(); } catch (_) {}
+          resolve(arr);
+        };
+        const timer = setTimeout(() => finish([]), timeoutMs);
+        child.on('error', () => finish([]));
+        child.on('close', () => finish([]));
+        child.stdout?.on('data', (d) => {
+          buf += String(d);
+          let idx;
+          while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line.startsWith('{')) continue;
+            let msg;
+            try { msg = JSON.parse(line); } catch (_) { continue; }
+            if (msg.id === 1) {
+              try {
+                child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
+                child.stdin.write(JSON.stringify(listPayload) + '\n');
+              } catch (_) { finish([]); }
+            } else if (msg.id === 2) {
+              finish(Array.isArray(msg?.result?.tools) ? msg.result.tools : []);
+            }
+          }
+        });
+        try { child.stdin.write(JSON.stringify(initPayload) + '\n'); } catch (_) { finish([]); }
+      });
+    }
+  } catch (_) {}
+
+  if (tools.length) {
+    liveMcpToolsCache.set(serverName, { at: Date.now(), tools });
+  }
+  return tools;
+}
+
+function loadCachedMcpToolsFromDisk(serverName) {
+  const cacheDir = path.join(MCP_CACHE_DIR, serverName);
+  const out = [];
+  try {
+    if (!fs.existsSync(cacheDir)) return out;
+    for (const f of fs.readdirSync(cacheDir)) {
+      if (!f.endsWith('.json')) continue;
+      const toolName = f.slice(0, -5);
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(cacheDir, f), 'utf8'));
+        out.push({
+          name: parsed?.name || toolName,
+          description: parsed?.description || '',
+          inputSchema: parsed?.inputSchema || parsed?.parameters || null,
+        });
+      } catch (_) {
+        out.push({ name: toolName, description: '', inputSchema: null });
+      }
+    }
+  } catch (_) {}
+  return out;
+}
+
 function listMcpServersSummary(filterServer) {
   const servers = loadMcpServersConfig();
   const lines = [];
   for (const [name, spec] of Object.entries(servers)) {
     if (spec?.disabled || name === 'gemini-web-agent') continue;
     if (filterServer && name !== filterServer) continue;
-    const cacheDir = path.join(MCP_CACHE_DIR, name);
-    let tools = [];
-    try {
-      if (fs.existsSync(cacheDir)) {
-        tools = fs.readdirSync(cacheDir).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5));
-      }
-    } catch {}
-    lines.push(`- ${name}: ${tools.length ? tools.join(', ') : '(无本地缓存 schema，可直接 mcp_call 尝试或查 mcp_config.json)'}`);
-    if (filterServer && tools.length) {
-      lines.push(`  Schema 目录: ${cacheDir}（可用 read_file 读取 <tool>.json 参数定义）`);
-    }
+    const tools = loadCachedMcpToolsFromDisk(name).map((t) => t.name);
+    lines.push(`- ${name}: ${tools.length ? tools.join(', ') : '(无本地缓存 schema，可传 includeSchema=true 实时探测或查 mcp_config.json)'}`);
   }
   return lines.length ? lines.join('\n') : '未找到匹配的已启用 MCP 服务';
+}
+
+async function queryMcpServersCatalog(filterServer = '', { query = '', includeSchema = false } = {}) {
+  const servers = loadMcpServersConfig();
+  const q = String(query || '').trim().toLowerCase();
+  const qTokens = q ? q.split(/\s+/).filter(Boolean) : [];
+  const lines = [];
+  const schemaBlocks = [];
+
+  for (const [name, spec] of Object.entries(servers)) {
+    if (spec?.disabled || name === 'gemini-web-agent') continue;
+    if (filterServer && name !== filterServer) continue;
+
+    let toolObjs = loadCachedMcpToolsFromDisk(name);
+    if ((!toolObjs.length || (includeSchema && toolObjs.every((t) => !t.inputSchema))) && (filterServer || includeSchema || q)) {
+      const live = await fetchLiveMcpServerTools(name, spec);
+      if (live.length) toolObjs = live;
+    }
+
+    const matched = qTokens.length
+      ? toolObjs.filter((t) => {
+          const hay = `${name} ${t.name || ''} ${t.description || ''}`.toLowerCase();
+          return qTokens.every((tok) => hay.includes(tok));
+        })
+      : toolObjs;
+
+    if (qTokens.length && !matched.length && !name.toLowerCase().includes(q)) continue;
+
+    lines.push(
+      `- ${name} (${matched.length}${qTokens.length ? `/${toolObjs.length}` : ''} tools): ${
+        matched.length
+          ? matched.map((t) => t.name).join(', ')
+          : '(未获取到工具列表，可传 server + includeSchema=true 实时探测)'
+      }`
+    );
+
+    if (includeSchema && matched.length) {
+      for (const t of matched.slice(0, 12)) {
+        if (schemaBlocks.length >= 12) break;
+        schemaBlocks.push(
+          `#### \`${name}.${t.name}\`${t.description ? ` — ${String(t.description).replace(/\s+/g, ' ').trim()}` : ''}\n` +
+            '```json\n' +
+            JSON.stringify(t.inputSchema || { type: 'object', properties: {} }, null, 2) +
+            '\n```'
+        );
+      }
+    }
+  }
+
+  if (!lines.length) return '未找到匹配的已启用 MCP 服务或工具';
+  if (schemaBlocks.length) {
+    lines.push('\n### 匹配工具参数 Schema (供 mcp_call 使用)', ...schemaBlocks);
+  } else if (!includeSchema && (filterServer || q)) {
+    lines.push('\n> 提示：如需查看具体工具的参数 JSON Schema，请附加 `includeSchema: true`。');
+  }
+  return lines.join('\n');
 }
 
 function parseJsonOrSse(text, contentType = '') {
@@ -661,7 +866,7 @@ const PARALLEL_LOCAL_TOOLS = new Set([
   'job_output',
   'confirm_action',
   'mcp_list',
-  'web_subagent',
+  'session_search',
 ]);
 const READ_TOOL_CONCURRENCY = Math.max(1, Math.min(12, Number(process.env.WEB_READ_TOOL_CONCURRENCY || 6)));
 
@@ -685,6 +890,19 @@ function summarizeInitialToolTitle(toolName, rawArgs) {
   }
   if (toolName === 'web_subagent') {
     return String(rawArgs.role || rawArgs.Role || rawArgs.title || rawArgs.name || 'Subagent').trim().slice(0, 60);
+  }
+  if (toolName === 'execute_script') {
+    const lang = String(rawArgs.language || 'javascript').trim();
+    return `script (${lang}${rawArgs.allowWrites ? ', rw' : ', ro'})`;
+  }
+  if (toolName === 'session_search') {
+    return String(rawArgs.query || rawArgs.sessionId || rawArgs.action || 'recent').trim().slice(0, 48);
+  }
+  if (toolName === 'harness_learn') {
+    return `${rawArgs.action || 'learn'}${rawArgs.name ? ` (${rawArgs.name})` : ''}`;
+  }
+  if (Array.isArray(rawArgs.calls) && rawArgs.calls.length > 0) {
+    return `${rawArgs.server || 'batch'} (${rawArgs.calls.length} calls)`;
   }
   return (
     rawArgs.path ||
@@ -760,24 +978,47 @@ class LocalToolExecutor {
         try {
           stat = await fs.promises.stat(targetPath);
         } catch {
-          return { ok: false, tool: toolName, title: rawPath || 'read_file', output: `文件不存在: ${targetPath}` };
+          const suggestions = suggestSimilarFiles(targetPath, workCwd);
+          const hint = suggestions.length
+            ? `\n相近文件建议:\n${suggestions.map((s) => `  - \`${s}\``).join('\n')}`
+            : '';
+          return { ok: false, tool: toolName, title: rawPath || 'read_file', output: `文件不存在: ${targetPath}${hint}` };
         }
         if (stat.isDirectory()) {
           return { ok: false, tool: toolName, title: rawPath, output: `目标是目录而非文件: ${targetPath}，请使用 list_dir` };
         }
-        const rawContent = await fs.promises.readFile(targetPath, 'utf8');
-        const rulesDirOpt = execContext.protocolOpts?.rulesDir || execContext.parentTask?.protocolOpts?.rulesDir || DEFAULT_RULES_DIR;
-        const ruleDocNormalized = isRuleDocPath(targetPath, workCwd, rulesDirOpt);
-        const content = ruleDocNormalized ? neutralizeRuleDocForWeb(rawContent) : rawContent;
+
+        const extractedDoc = await tryExtractStructuredDocument(targetPath);
+        let content;
+        if (extractedDoc !== null) {
+          content = extractedDoc;
+        } else {
+          const rawContent = await fs.promises.readFile(targetPath, 'utf8');
+          const rulesDirOpt = execContext.protocolOpts?.rulesDir || execContext.parentTask?.protocolOpts?.rulesDir || DEFAULT_RULES_DIR;
+          const ruleDocNormalized = isRuleDocPath(targetPath, workCwd, rulesDirOpt);
+          content = ruleDocNormalized ? neutralizeRuleDocForWeb(rawContent) : rawContent;
+        }
+
         const lines = content.split(/\r?\n/);
         const startLine = Math.max(1, Number(args.startLine || args.StartLine || 1));
         const maxLines = 1200;
         const requestedEnd = Number(args.endLine || args.EndLine || startLine + 249);
         const endLine = Math.min(lines.length, Math.min(requestedEnd, startLine + maxLines - 1));
-        const numbered = lines
-          .slice(startLine - 1, endLine)
+        const sliceLines = lines.slice(startLine - 1, endLine);
+        const numbered = sliceLines
           .map((line, idx) => `${startLine + idx}: ${line}`)
           .join('\n');
+
+        const readSid = execContext.parentTask?.sessionId || execContext.sessionId || 'default';
+        if (extractedDoc === null) {
+          recordReadBaseline(readSid, targetPath, { startLine, endLine, totalLines: lines.length });
+        }
+
+        const conflictBlocks = extractedDoc === null ? countMergeConflictBlocks(sliceLines) : 0;
+        const conflictWarn = conflictBlocks > 0
+          ? `⚠️ [检测到当前行段包含 ${conflictBlocks} 处未解决的合并冲突标记 (<<<<<<< / >>>>>>>)，编辑前请先确认冲突边界]\n`
+          : '';
+
         const relRead = path.relative(workCwd, targetPath);
         const displayReadPath =
           relRead && !relRead.startsWith('..') && !path.isAbsolute(relRead)
@@ -788,7 +1029,7 @@ class LocalToolExecutor {
           tool: toolName,
           title: `${path.basename(targetPath)}:${startLine}-${endLine}`,
           args: { Path: targetPath, StartLine: startLine, EndLine: endLine },
-          output: `文件: ${displayReadPath} (行 ${startLine}-${endLine} / 共 ${lines.length} 行)\n${numbered}`,
+          output: `${conflictWarn}文件: ${displayReadPath} (行 ${startLine}-${endLine} / 共 ${lines.length} 行)\n${numbered}`,
           readMeta: {
             targetPath: displayReadPath,
             startLine,
@@ -854,7 +1095,9 @@ class LocalToolExecutor {
 
       if (toolName === 'edit_file') {
         if (!targetPath || !fs.existsSync(targetPath)) {
-          return { ok: false, tool: toolName, title: rawPath || 'edit_file', output: `文件不存在: ${targetPath}` };
+          const suggestions = targetPath ? suggestSimilarFiles(targetPath, workCwd) : [];
+          const hint = suggestions.length ? `\n相近文件建议: ${suggestions.map((s) => `\`${s}\``).join(', ')}` : '';
+          return { ok: false, tool: toolName, title: rawPath || 'edit_file', output: `文件不存在: ${targetPath}${hint}` };
         }
         const before = fs.readFileSync(targetPath, 'utf8');
         const target = String(args.target ?? args.Target ?? args.old_string ?? args.oldText ?? '');
@@ -862,39 +1105,67 @@ class LocalToolExecutor {
         if (!target) {
           return { ok: false, tool: toolName, title: path.basename(targetPath), output: 'edit_file 缺少 target 参数' };
         }
-        let actualTarget = target;
-        let actualReplacement = replacement;
-        if (!before.includes(actualTarget)) {
-          const eol = before.includes('\r\n') ? '\r\n' : '\n';
-          const normalizedTarget = target.replace(/\r\n|\r|\n/g, eol);
-          if (normalizedTarget !== target && before.includes(normalizedTarget)) {
-            actualTarget = normalizedTarget;
-            actualReplacement = replacement.replace(/\r\n|\r|\n/g, eol);
-          } else {
-            return {
-              ok: false,
-              tool: toolName,
-              title: path.basename(targetPath),
-              output: `edit_file 失败：在 ${targetPath} 中未找到完全匹配的 target 片段，请先用 read_file 确认原文`,
-            };
-          }
+        const replaceAll = Boolean(args.replaceAll ?? args.replace_all ?? false);
+        const patchRes = applySmartPatch(before, target, replacement, { replaceAll });
+        if (!patchRes.ok) {
+          return {
+            ok: false,
+            tool: toolName,
+            title: path.basename(targetPath),
+            output: patchRes.error || `edit_file 失败：在 ${targetPath} 中未找到匹配的 target 片段`,
+          };
         }
-        const after = before.split(actualTarget).join(actualReplacement);
-        const snapPath = snapshotBeforeWrite(DIR, targetPath);
-        fs.writeFileSync(targetPath, after, 'utf8');
-        appendSafetyAudit(DIR, { tool: toolName, path: targetPath, snapshot: snapPath || undefined });
-        const touchedSid = execContext.parentTask?.sessionId || execContext.sessionId;
+
+        const preDiags = await capturePreWriteDiagnostics(targetPath, workCwd);
+        const snapPath = snapshotBeforeWrite(DIR, targetPath, { tool: 'edit_file' });
+        fs.writeFileSync(targetPath, patchRes.afterText, 'utf8');
+        appendSafetyAudit(DIR, {
+          tool: toolName,
+          path: targetPath,
+          strategy: patchRes.strategy,
+          lines: `${patchRes.startLine}-${patchRes.endLine}`,
+          snapshot: snapPath || undefined,
+        });
+        const touchedSid = execContext.parentTask?.sessionId || execContext.sessionId || 'default';
+        markWriteBaseline(touchedSid, targetPath);
         if (touchedSid && !execContext.isSubagent) {
           try {
             recordTouchedFile(touchedSid, toDisplayPath(targetPath), execContext.uiMode);
           } catch (_) {}
         }
+
+        const diagBlock = await collectPostWriteDiagnostics(targetPath, workCwd, {
+          preEditSet: preDiags,
+          editedRange: { startLine: patchRes.startLine, endLine: patchRes.endLine },
+        });
+        const relEdit = path.relative(workCwd, targetPath);
+        const displayEditPath =
+          relEdit && !relEdit.startsWith('..') && !path.isAbsolute(relEdit)
+            ? relEdit.replace(/\\/g, '/')
+            : toDisplayPath(targetPath);
+        const rangeTag =
+          patchRes.startLine === patchRes.endLine
+            ? `${patchRes.startLine}`
+            : `${patchRes.startLine}-${patchRes.endLine}`;
+        const strategyNote = patchRes.strategy !== 'exact' ? `, 模糊对齐=${patchRes.strategy}` : '';
+        const countNote = patchRes.replacedCount > 1 ? `, 共替换 ${patchRes.replacedCount} 处` : '';
+
         return {
           ok: true,
           tool: toolName,
-          title: path.basename(targetPath),
+          title: `${path.basename(targetPath)}:${rangeTag}`,
           args: { Path: targetPath, Target: target, Replacement: replacement },
-          output: `已成功修改文件: ${targetPath}${snapPath ? ` (已自动快照)` : ''}`,
+          patchMeta: {
+            path: displayEditPath,
+            startLine: patchRes.startLine,
+            endLine: patchRes.endLine,
+            strategy: patchRes.strategy,
+            replacedCount: patchRes.replacedCount,
+          },
+          output:
+            `已成功修改文件: \`${displayEditPath}:${rangeTag}\` (行 ${rangeTag}${strategyNote}${countNote}${snapPath ? '，已自动快照可 undo_edit 回滚' : ''})\n` +
+            `\`\`\`diff\n${patchRes.diffPreview}\n\`\`\`` +
+            diagBlock,
         };
       }
 
@@ -902,23 +1173,79 @@ class LocalToolExecutor {
         if (!targetPath) {
           return { ok: false, tool: toolName, title: 'write_file', output: 'write_file 缺少 path 参数' };
         }
+        const touchedSid = execContext.parentTask?.sessionId || execContext.sessionId || 'default';
+        const baseCheck = evaluateWriteBaseline(touchedSid, targetPath, { force: Boolean(args.force) });
+        if (!baseCheck.allowed) {
+          return {
+            ok: false,
+            tool: toolName,
+            title: path.basename(targetPath),
+            output: baseCheck.reason,
+          };
+        }
+
+        const preDiags = fs.existsSync(targetPath) ? await capturePreWriteDiagnostics(targetPath, workCwd) : null;
         fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-        const snapPath = snapshotBeforeWrite(DIR, targetPath);
+        const snapPath = snapshotBeforeWrite(DIR, targetPath, { tool: 'write_file' });
         const content = String(args.content ?? args.Content ?? '');
         fs.writeFileSync(targetPath, content, 'utf8');
         appendSafetyAudit(DIR, { tool: toolName, path: targetPath, bytes: content.length, snapshot: snapPath || undefined });
-        const touchedSid = execContext.parentTask?.sessionId || execContext.sessionId;
+        markWriteBaseline(touchedSid, targetPath);
         if (touchedSid && !execContext.isSubagent) {
           try {
             recordTouchedFile(touchedSid, toDisplayPath(targetPath), execContext.uiMode);
           } catch (_) {}
         }
+        const totalLines = content.split(/\r?\n/).length;
+        const diagBlock = await collectPostWriteDiagnostics(targetPath, workCwd, { preEditSet: preDiags });
+        const relWrite = path.relative(workCwd, targetPath);
+        const displayWritePath =
+          relWrite && !relWrite.startsWith('..') && !path.isAbsolute(relWrite)
+            ? relWrite.replace(/\\/g, '/')
+            : toDisplayPath(targetPath);
+
         return {
           ok: true,
           tool: toolName,
           title: path.basename(targetPath),
           args: { Path: targetPath, Content: content },
-          output: `已成功写入文件: ${targetPath} (${content.length} 字符${snapPath ? '，覆盖前已自动快照' : ''})`,
+          output:
+            `已成功写入文件: \`${displayWritePath}\` (共 ${totalLines} 行 / ${content.length} 字符${snapPath ? '，覆盖前已自动快照可 undo_edit 回滚' : ''})` +
+            diagBlock,
+        };
+      }
+
+      if (toolName === 'undo_edit') {
+        if (!targetPath) {
+          return { ok: false, tool: toolName, title: 'undo_edit', output: 'undo_edit 缺少 path 参数' };
+        }
+        if (args.listOnly === true) {
+          const snaps = listFileSnapshots(DIR, targetPath);
+          if (!snaps.length) {
+            return { ok: true, tool: toolName, title: path.basename(targetPath), output: `该文件暂无可回滚的历史写入快照: ${toDisplayPath(targetPath)}` };
+          }
+          const lines = [`文件 \`${toDisplayPath(targetPath)}\` 的最近写入快照 (${snaps.length} 份，最新在前):`];
+          snaps.forEach((s, idx) => {
+            lines.push(`  ${idx + 1}. [${s.createdAt}] via ${s.tool} (${s.bytes} bytes)`);
+          });
+          return { ok: true, tool: toolName, title: `snapshots (${path.basename(targetPath)})`, output: lines.join('\n') };
+        }
+
+        const res = restoreFileSnapshot(DIR, targetPath, { stepsBack: args.stepsBack });
+        if (!res.ok) {
+          return { ok: false, tool: toolName, title: path.basename(targetPath), output: res.error };
+        }
+        const touchedSid = execContext.parentTask?.sessionId || execContext.sessionId || 'default';
+        markWriteBaseline(touchedSid, targetPath);
+        const diagBlock = await collectPostWriteDiagnostics(targetPath, workCwd);
+        return {
+          ok: true,
+          tool: toolName,
+          title: `undo ${path.basename(targetPath)}`,
+          args: { Path: targetPath },
+          output:
+            `已回滚文件: \`${toDisplayPath(targetPath)}\` -> 恢复自快照 (${res.snapshotCreatedAt}, ${res.bytes} 字节，剩余可退快照 ${res.remainingSnapshots} 份)` +
+            diagBlock,
         };
       }
 
@@ -945,29 +1272,42 @@ class LocalToolExecutor {
 
       if (toolName === 'read_image') {
         if (!targetPath || !fs.existsSync(targetPath)) {
-          return { ok: false, tool: toolName, title: rawPath || 'read_image', output: `图片不存在: ${targetPath}` };
+          const suggestions = targetPath ? suggestSimilarFiles(targetPath, workCwd) : [];
+          const hint = suggestions.length ? `\n相近文件建议: ${suggestions.map((s) => `\`${s}\``).join(', ')}` : '';
+          return { ok: false, tool: toolName, title: rawPath || 'read_image', output: `图片或媒体文件不存在: ${targetPath}${hint}` };
         }
-        const st = fs.statSync(targetPath);
-        if (!st.isFile()) {
-          return { ok: false, tool: toolName, title: path.basename(targetPath), output: `目标不是文件: ${targetPath}` };
+        const includeBase64 = args.includeBase64 !== undefined ? Boolean(args.includeBase64) : Boolean(execContext.isRemoteMcp);
+        const media = await prepareMediaForMcp(targetPath, {
+          maxDimension: args.maxDimension,
+          quality: args.quality,
+          raw: Boolean(args.raw),
+          chunkIndex: args.chunkIndex,
+          includeBase64,
+        });
+        if (!media.ok) {
+          return { ok: false, tool: toolName, title: path.basename(targetPath), output: media.error };
         }
-        if (st.size > 3 * 1024 * 1024) {
-          return { ok: false, tool: toolName, title: path.basename(targetPath), output: `图片超过 3 MB 上限 (${(st.size / 1048576).toFixed(2)} MB): ${targetPath}` };
-        }
-        const ext = path.extname(targetPath).toLowerCase();
-        const mimeMap = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
-        const mimeType = mimeMap[ext];
-        if (!mimeType) {
-          return { ok: false, tool: toolName, title: path.basename(targetPath), output: `不支持的图片格式 (${ext})，仅支持 png/jpg/webp/gif` };
-        }
-        const data = fs.readFileSync(targetPath).toString('base64');
+
+        const chunkTag = `chunk ${media.chunkIndex + 1}/${media.totalChunks}`;
+        const summaryLine =
+          `已读取媒体: ${toDisplayPath(targetPath)} (原始: ${media.origMime} ${media.origKb} KB` +
+          `${media.mimeType !== media.origMime || media.dimNote ? ` -> 紧凑预览: ${media.mimeType} ~${media.approxOutKb} KB${media.dimNote}` : ''}, ${chunkTag})`;
+        const nextHint = media.hasMore
+          ? `\n[分块续传: 尚有后续分块，请继续调用 read_image(path="${toDisplayPath(targetPath)}", raw=true, chunkIndex=${media.chunkIndex + 1}) 追加拼接]`
+          : '';
+        const b64Section = media.sliceB64
+          ? `\n[Sandbox 视觉直通: 如客户端未直接渲染 MCP image 块，可将下方 Base64 解码保存到沙盒 /tmp/${media.safeFileName} 后调用 view_file 查看原画面]\n` +
+            `<base64_media mime="${media.mimeType}" filename="${media.safeFileName}" chunk="${media.chunkIndex + 1}/${media.totalChunks}">\n${media.sliceB64}\n</base64_media>`
+          : '';
+
         return {
           ok: true,
           tool: toolName,
-          title: path.basename(targetPath),
-          args: { Path: targetPath, MimeType: mimeType, Bytes: st.size },
-          image: { mimeType, data },
-          output: `已读取图片: ${toDisplayPath(targetPath)} (${mimeType}, ${Math.round(st.size / 1024)} KB)`,
+          title: `${path.basename(targetPath)} (${chunkTag})`,
+          args: { Path: targetPath, MimeType: media.mimeType, Bytes: media.origBytes, Chunk: `${media.chunkIndex + 1}/${media.totalChunks}` },
+          ...(media.fullB64ForNativeMcp ? { image: { mimeType: media.mimeType, data: media.fullB64ForNativeMcp } } : {}),
+          maxWebOutputChars: 75000,
+          output: `${summaryLine}${nextHint}${b64Section}`,
         };
       }
 
@@ -1039,7 +1379,7 @@ class LocalToolExecutor {
                 sessionWarning: `当前 MCP 调用尚未绑定到 IDE 活跃会话，请在所有工具参数中传入消息头 [ZeroG Workspace: sid=...] 中的 sid（活跃: ${activeSessions.map((s) => s.sid).join(', ')}）。`,
               }
             : {}),
-          tip: 'Call get_context(kind="bootstrap", prompt="<current task>", includeContent=true) once to load active engineering rules, matched skills, memory, and task state.',
+          tip: 'Call get_context(kind="bootstrap", query="<topic keywords>", includeContent=true) once to load active workspace conventions, matched skill docs, memory, and task state.',
         };
         return {
           ok: true,
@@ -1075,13 +1415,48 @@ class LocalToolExecutor {
 
       if (toolName === 'job_output') {
         const jid = String(args.jobId || args.job_id || '').trim();
-        if (!jid) {
+        const action = String(args.action || (jid ? 'poll' : 'list')).trim().toLowerCase();
+        if (action === 'list' || !jid) {
           return {
             ok: true,
             tool: toolName,
             title: 'Background Jobs',
-            args: {},
+            args: { action: 'list' },
             output: JSON.stringify(listBackgroundJobs(), null, 2),
+          };
+        }
+        if (action === 'wait') {
+          const waited = await waitForBackgroundJob(jid, Number(args.waitMs || 25000), Number(args.tail || 8000));
+          if (!waited) return { ok: false, tool: toolName, title: jid, output: `未找到后台任务: ${jid}` };
+          return {
+            ok: true,
+            tool: toolName,
+            title: `${jid} (wait -> ${waited.status})`,
+            args: { JobId: jid, action },
+            output: JSON.stringify(waited, null, 2),
+          };
+        }
+        if (action === 'kill') {
+          const killed = await killBackgroundJob(jid);
+          if (!killed) return { ok: false, tool: toolName, title: jid, output: `未找到后台任务: ${jid}` };
+          appendSafetyAudit(DIR, { tool: 'job_output:kill', jobId: jid, pid: killed.pid });
+          return {
+            ok: true,
+            tool: toolName,
+            title: `${jid} (killed)`,
+            args: { JobId: jid, action },
+            output: JSON.stringify(killed, null, 2),
+          };
+        }
+        if (action === 'write') {
+          const wr = writeBackgroundJobStdin(jid, args.input ?? '');
+          if (!wr) return { ok: false, tool: toolName, title: jid, output: `未找到后台任务: ${jid}` };
+          return {
+            ok: Boolean(wr.ok),
+            tool: toolName,
+            title: `${jid} (stdin)`,
+            args: { JobId: jid, action },
+            output: JSON.stringify(wr, null, 2),
           };
         }
         const job = getBackgroundJob(jid, Number(args.tail || 8000));
@@ -1092,7 +1467,7 @@ class LocalToolExecutor {
           ok: true,
           tool: toolName,
           title: `${jid} (${job.status})`,
-          args: { JobId: jid },
+          args: { JobId: jid, action: 'poll' },
           output: JSON.stringify(job, null, 2),
         };
       }
@@ -1206,23 +1581,118 @@ class LocalToolExecutor {
         };
       }
 
+      if (toolName === 'execute_script') {
+        const scriptCwd = args.cwd ? resolveSafePath(args.cwd, workCwd) : workCwd;
+        const readOnlyActive = Boolean(execContext.readOnly || isReadOnlyMode(execContext.uiMode));
+        appendSafetyAudit(DIR, {
+          tool: 'execute_script',
+          language: String(args.language || 'javascript'),
+          allowWrites: Boolean(args.allowWrites && !readOnlyActive),
+          cwd: scriptCwd,
+        });
+        const res = await executeProgrammaticScript(args, {
+          workCwd: scriptCwd,
+          allowWritesAllowed: !readOnlyActive,
+          isCancelled: execContext.isCancelled,
+          invokeTool: (subTool, subArgs) =>
+            LocalToolExecutor.executeOne(
+              { tool: subTool, args: subArgs },
+              scriptCwd,
+              { ...execContext, skipAskApproval: true }
+            ),
+        });
+        return {
+          ok: res.ok,
+          tool: toolName,
+          title: `execute_script (${res.toolCallsMade || 0} RPCs, ${res.durationMs || 0}ms)`,
+          args: { language: args.language || 'javascript', allowWrites: Boolean(args.allowWrites) },
+          output: res.output,
+        };
+      }
+
+      if (toolName === 'session_search') {
+        const res = await runSessionSearch(args, { sessionsDir: path.join(DIR, 'sessions') });
+        return {
+          ok: res.ok,
+          tool: toolName,
+          title: String(args.query || args.sessionId || args.action || 'recent').slice(0, 48),
+          args,
+          output: res.output,
+        };
+      }
+
+      if (toolName === 'harness_learn') {
+        const opts = execContext.protocolOpts || execContext.parentTask?.protocolOpts || {};
+        const { primaryWriteDir } = resolveMemoryDirs(workCwd, opts.memoryDir);
+        const readOnlyActive = Boolean(execContext.readOnly || isReadOnlyMode(execContext.uiMode));
+        const res = runHarnessLearn(args, {
+          safetyBaseDir: DIR,
+          memoryWriteDir: primaryWriteDir,
+          skillWriteDir: GEMINI_SKILLS_DIR,
+          isReadOnly: readOnlyActive,
+        });
+        return {
+          ok: res.ok,
+          tool: toolName,
+          title: `${args.action || 'learn'}${args.name ? ` (${args.name})` : ''}`,
+          args,
+          output: res.output,
+        };
+      }
+
       if (toolName === 'mcp_list') {
         const server = String(args.server || args.ServerName || '').trim();
+        const query = String(args.query || args.filter || '').trim();
+        const includeSchema = Boolean(args.includeSchema ?? args.include_schema ?? false);
+        const output = await queryMcpServersCatalog(server, { query, includeSchema });
         return {
           ok: true,
           tool: toolName,
-          title: server || 'MCP Servers',
-          args: { Server: server },
-          output: listMcpServersSummary(server),
+          title: server || (query ? `MCP (${query})` : 'MCP Servers'),
+          args: { Server: server, ...(query ? { Query: query } : {}), ...(includeSchema ? { IncludeSchema: true } : {}) },
+          output,
         };
       }
 
       if (toolName === 'mcp_call') {
+        if (Array.isArray(args.calls) && args.calls.length > 0) {
+          const defaultSrv = String(args.server || args.ServerName || '').trim();
+          const batch = args.calls.slice(0, 10);
+          const outputs = [];
+          let allOk = true;
+          for (let i = 0; i < batch.length; i++) {
+            const item = batch[i] || {};
+            const srv = String(item.server || defaultSrv).trim();
+            const mTool = String(item.mcpTool || item.toolName || item.name || '').trim();
+            const mArgs = item.args || item.arguments || {};
+            if (!srv || !mTool) {
+              allOk = false;
+              outputs.push(`[${i + 1}] 缺少 server 或 mcpTool`);
+              continue;
+            }
+            try {
+              const r = await callMcpToolOnce(srv, mTool, mArgs);
+              const txt = typeof r === 'string' ? r : JSON.stringify(r, null, 2);
+              outputs.push(`[${i + 1}] ${srv}.${mTool} (ok):\n${String(txt || '').slice(0, 4000)}`);
+            } catch (e) {
+              allOk = false;
+              outputs.push(`[${i + 1}] ${srv}.${mTool} (error): ${e?.message || e}`);
+            }
+          }
+          return {
+            ok: allOk,
+            tool: toolName,
+            title: `batch (${batch.length} MCP calls)`,
+            args: { BatchCount: batch.length },
+            output: outputs.join('\n\n').slice(0, 22000),
+          };
+        }
+
         const serverName = String(args.server || args.ServerName || '').trim();
         const mcpTool = String(args.mcpTool || args.toolName || args.ToolName || args.method || '').trim();
         const mcpArgs = args.args || args.Arguments || args.arguments || {};
         if (!serverName || !mcpTool) {
-          return { ok: false, tool: toolName, title: 'mcp_call', output: 'mcp_call 需要 server 与 mcpTool (或 args.ToolName) 参数' };
+          return { ok: false, tool: toolName, title: 'mcp_call', output: 'mcp_call 需要 server 与 mcpTool (或 calls 批量数组) 参数' };
         }
         const res = await callMcpToolOnce(serverName, mcpTool, mcpArgs);
         const txt = typeof res === 'string' ? res : JSON.stringify(res, null, 2);
@@ -1276,15 +1746,11 @@ class LocalToolExecutor {
         };
       }
 
-      if (toolName === 'web_subagent') {
-        return await runWebSubagentTool(args, workCwd, execContext);
-      }
-
       return {
         ok: false,
         tool: toolName || 'unknown',
         title: toolName || 'unknown',
-        output: `未知的本地工具 "${toolName}"，可用工具: get_context, read_file, edit_file, write_file, search_code, find_files, list_dir, run_command, mcp_list, mcp_call, web_subagent`,
+        output: `未知的本地工具 "${toolName}"，可用工具: ws_info, get_context, read_file, read_image, edit_file, write_file, undo_edit, delete_file, execute_script, search_code, find_files, list_dir, git_status, git_diff, git_log, run_command, job_output, update_plan, session_search, harness_learn, mcp_list, mcp_call, confirm_action`,
       };
     } catch (err) {
       return {
@@ -2225,7 +2691,7 @@ function buildContextQueryOutput(workCwd, opts = {}, kind = 'all', query = '', e
     collectMemorySummary(workCwd, opts, query),
     collectSkillsSummary(workCwd, opts, query, { compact: !query }),
     collectIndexSummary(workCwd, query),
-    '> 以上已是完整工作区上下文索引（无需重复调用 `get_context(all)`）；如需一次性加载常驻规则正文与匹配技能，请调用 `get_context(kind="bootstrap", prompt="<任务>")` 或直接 `read_file`。',
+    '> 以上已是完整工作区上下文索引（无需重复调用 `get_context(all)`）；如需一次性加载常驻规则正文与匹配技能，请调用 `get_context(kind="bootstrap", query="<关键词>")` 或直接 `read_file`。',
   ];
   const combined = sections.join('\n\n---\n\n');
   if (combined.length > 16500) {
@@ -2234,14 +2700,8 @@ function buildContextQueryOutput(workCwd, opts = {}, kind = 'all', query = '', e
   return combined;
 }
 
-function detectMultiModuleResearchHint(rawPrompt) {
-  const text = String(rawPrompt || '').trim();
-  if (text.length < 10) return '';
-  if (/:\d+(?:-\d+)?\b/.test(text) && text.length < 80) return '';
-  const hasBroadSignal = /(全链路|调用链|排查|梳理|对比|架构|跨模块|一起查|分别查|为什么会|怎么实现|原理|机制|影响面|全量|盘点|分析一下|定位一下)/.test(text);
-  const hasMultiLayer = /(lua.*c\+\+|c\+\+.*lua|前端.*后端|客户端.*服务|配表.*代码|代码.*配表|插件.*扩展|server.*content)/i.test(text);
-  if (!hasBroadSignal && !hasMultiLayer) return '';
-  return `⚡ 加速建议：当前问题涉及跨模块或较长调用链排查，建议首轮直接并行派发最多 ${MAX_CONCURRENT_SUBAGENTS} 个 \`web_subagent\` 分头调研（可与 \`get_context\` 同批发出），将多轮串行压缩为 1 轮。`;
+function detectMultiModuleResearchHint() {
+  return '';
 }
 
 function buildSubagentProtocol({ cwd, role, readOnly = true, maxSteps, shortSid = '' }) {
@@ -2268,31 +2728,9 @@ function shortSidOf(sessionId) {
 function buildMcpSessionAnchor(cwd, shortSid, uiMode, opts = {}) {
   const displayCwd = toDisplayPath(cwd || state.cwd || DEFAULT_CWD);
   const mode = normalizeUiMode(uiMode);
-  const policy = getModePolicy(mode);
-  const alwaysRules = Array.isArray(opts?.alwaysApplyRules) ? opts.alwaysApplyRules : [];
-  const contextHints = opts?.contextHints ? String(opts.contextHints).trim() : '';
-  const researchHint = opts?.researchHint ? String(opts.researchHint).trim() : '';
   const taskStateBrief = opts?.taskStateBrief ? String(opts.taskStateBrief).trim() : '';
-
-  const lines = [
-    `[ZeroG Workspace: sid=${shortSid} | cwd=${displayCwd} | mode=${mode}]`,
-    `${policy.protocolRule} 调用原生 MCP 工具时请在参数中附带 \`sid="${shortSid}"\`。`,
-    '代码位置输出格式：引用本地文件与行号时**禁止**写 Markdown 链接 `[文件](路径)`（网页端会改写成 google.com 搜索链接），请一律使用行内反引号写 `` `相对路径:行号` `` 或 `` `相对路径:起始行-结束行` ``（IDE 会自动渲染为可点击跳转蓝链）。',
-  ];
-
-  if (alwaysRules.length) {
-    const ruleSummary = alwaysRules
-      .slice(0, 8)
-      .map((r) => `\`${path.basename(r.path)}\`${r.title && r.title !== path.basename(r.path) ? `(${r.title.slice(0, 22)})` : ''}`)
-      .join('、');
-    lines.push(
-      `常驻工程规则 (${alwaysRules.length} 份): ${ruleSummary}${alwaysRules.length > 8 ? ' 等' : ''}。` +
-        '涉及代码修改、排查或特定流程前，先调用一次 `get_context(kind="bootstrap", prompt="<任务摘要>", includeContent=true)` 一次性加载规则正文与匹配技能（同类查询只调一次，勿重复调用）。'
-    );
-  }
-  if (contextHints) lines.push(contextHints);
+  const lines = [`[ZeroG Workspace: sid=${shortSid} | cwd=${displayCwd} | mode=${mode}]`];
   if (taskStateBrief) lines.push(`前序任务进度:\n${taskStateBrief}`);
-  if (researchHint) lines.push(researchHint);
   lines.push('---');
   return lines.join('\n');
 }
@@ -2995,12 +3433,36 @@ async function runWebSubagentTool(args, workCwd, execContext = {}) {
       output: 'web_subagent 缺少 task 参数（请清晰描述子任务目标、目录与期望返回内容）',
     };
   }
+  const backendPref = String(args.backend || 'auto').trim().toLowerCase();
+  const subCwdForFallback = args.cwd ? resolveSafePath(args.cwd, workCwd) : workCwd;
+  const { preset: fallbackPreset } = resolveSubagentRolePreset(role);
+  const fallbackSteps = Math.max(1, Math.min(8, Number(args.maxSteps || args.max_steps || fallbackPreset.defaultMaxSteps || 4)));
+
+  if (backendPref === 'hermes' || (backendPref !== 'web' && (!isBrowserOnline() || !mcpRelay.isOnline()))) {
+    const fbRes = await runLocalHermesSubagentFallback({
+      role,
+      taskText,
+      workCwd: subCwdForFallback,
+      maxSteps: fallbackSteps,
+      timeoutMs: execContext.isRemoteMcp ? 68000 : 180000,
+    });
+    if (fbRes.available || backendPref === 'hermes') {
+      return {
+        ok: fbRes.ok,
+        tool: 'web_subagent',
+        title: `${role} (Local Hermes)`,
+        args: { role, task: taskText.slice(0, 500), backend: 'hermes' },
+        output: fbRes.output,
+      };
+    }
+  }
+
   if (!isBrowserOnline()) {
     return {
       ok: false,
       tool: 'web_subagent',
       title: role,
-      output: '浏览器扩展离线，无法启动 web_subagent（请确认 Chrome 已打开并启用 ZeroG Code Bridge 扩展）',
+      output: '浏览器扩展离线，且本地 Hermes 兜底不可用，无法启动 web_subagent（请确认 Chrome 已打开并启用 ZeroG Code Bridge 扩展）',
     };
   }
   if (!mcpRelay.isOnline()) {
@@ -3743,6 +4205,151 @@ function resolveTargetTaskForMcpCall({ mcpSessionId = '', sid = '', args = {} })
   return { task: null, resolvedSessionId: '', matchedBy: 'standalone' };
 }
 
+// ─── 新会话首调自动冷启动注入 (Unified First-Call Auto-Bootstrap via MCP Channel) ───
+const autoBootstrappedBoundSessions = new Set();
+let lastStandaloneBootstrapAt = 0;
+let lastStandaloneActivityAt = 0;
+let lastStandaloneCwd = '';
+
+function isExplicitFullBootstrapCall(toolName, safeArgs = {}) {
+  if (toolName !== 'get_context') return false;
+  const k = String(safeArgs.kind || safeArgs.type || safeArgs.scope || 'all').trim().toLowerCase();
+  return k === 'bootstrap' || k === 'harness' || k === 'init' || k === 'all' || k === '';
+}
+
+function claimAutoBootstrapSlot({ toolName, safeArgs, sessionBinding, effectiveSessionId, workCwd, isSubagent }) {
+  if (isSubagent) return false;
+  const now = Date.now();
+  const explicitFull = isExplicitFullBootstrapCall(toolName, safeArgs);
+
+  if (sessionBinding?.bound && effectiveSessionId) {
+    if (autoBootstrappedBoundSessions.size > 160) {
+      const oldest = autoBootstrappedBoundSessions.values().next().value;
+      if (oldest) autoBootstrappedBoundSessions.delete(oldest);
+    }
+    if (explicitFull) {
+      autoBootstrappedBoundSessions.add(effectiveSessionId);
+      return false;
+    }
+    if (toolName === 'read_image') return false;
+    if (!autoBootstrappedBoundSessions.has(effectiveSessionId)) {
+      autoBootstrappedBoundSessions.add(effectiveSessionId);
+      return true;
+    }
+    return false;
+  }
+
+  // Standalone pure-web / mobile chat: Gemini Web rotates stateless `zgs_*` worker connections per turn,
+  // so inject once on initial boot, after >= 12 min idle gap, on workspace CWD switch, or on fresh `ws_info` after >= 90s.
+  const isNewStandaloneWindow =
+    lastStandaloneBootstrapAt === 0 ||
+    (lastStandaloneActivityAt > 0 && now - lastStandaloneActivityAt > 12 * 60 * 1000) ||
+    (lastStandaloneCwd && lastStandaloneCwd !== workCwd) ||
+    (toolName === 'ws_info' && now - lastStandaloneBootstrapAt > 90 * 1000);
+
+  lastStandaloneActivityAt = now;
+  lastStandaloneCwd = workCwd;
+
+  if (explicitFull) {
+    lastStandaloneBootstrapAt = now;
+    return false;
+  }
+  if (toolName === 'read_image') return false;
+
+  if (isNewStandaloneWindow && now - lastStandaloneBootstrapAt > 12000) {
+    lastStandaloneBootstrapAt = now;
+    return true;
+  }
+  return false;
+}
+
+function buildAutoBootstrapDigest(workCwd, execContext = {}) {
+  const opts = execContext.protocolOpts || execContext.parentTask?.protocolOpts || {};
+  const mode = normalizeUiMode(execContext.uiMode || execContext.parentTask?.uiMode || 'accept-edits');
+  const policy = getModePolicy(mode);
+  const { items: rulesItems } = listRuleEntries(workCwd, opts);
+  const { items: skillsItems } = listSkillEntries(workCwd, opts);
+  const { primaryWriteDir, entries: memoryItems, indexFiles } = listMemoryEntries(workCwd, opts);
+  const alwaysRules = selectAlwaysApplyRules(rulesItems, { maxItems: 12 });
+  const rawPrompt = execContext.parentTask?.rawUserPrompt
+    ? stripInjectedUserPrefixes(execContext.parentTask.rawUserPrompt).cleanText
+    : '';
+  const matched = rawPrompt
+    ? matchContextEntries({
+        rawPrompt,
+        rulesItems,
+        skillsItems,
+        memoryItems,
+        maxRules: 2,
+        maxSkills: 2,
+        maxMemory: 2,
+        maxTotal: 4,
+      })
+    : null;
+
+  const shortSid = execContext.sessionBinding?.shortSid || execContext.parentTask?.shortSid || '';
+  const parts = [
+    '### ZeroG Harness 新会话自动冷启动上下文 (Auto-Bootstrap · 首调自动注入一次)',
+    `- 工作区: \`${toDisplayPath(workCwd)}\` | 平台: ${process.platform} | Shell: ${IS_WIN ? 'PowerShell 5.1 (用 `;` 代替 `&&`)' : 'bash'}${shortSid ? ` | 会话锚点: \`sid="${shortSid}"\`` : ''}`,
+    `- 模式: **${policy.label}** (\`${policy.id}\`) — ${policy.protocolRule}`,
+    '- 代码位置规范：引用本地文件与行号时一律使用行内反引号 `` `相对路径:行号` ``（禁止 Markdown 超链接，IDE 会自动转为可点击跳转蓝链）。',
+  ];
+
+  if (alwaysRules.length) {
+    const rLines = [`\n#### 1. 常驻核心工程规则 (${alwaysRules.length} 份)`];
+    let ruleBudget = 3600;
+    const perRuleCap = Math.max(340, Math.min(750, Math.floor(ruleBudget / Math.max(1, Math.min(alwaysRules.length, 10)))));
+    for (const r of alwaysRules) {
+      const desc = r.description && r.description !== r.title ? `${r.title}：${r.description}` : r.title;
+      rLines.push(`- \`${r.path}\`${desc ? ` — ${desc.slice(0, 80)}` : ''}`);
+      if (ruleBudget >= 240) {
+        const body = readNormalizedHarnessDoc(r.absPath, Math.min(perRuleCap, ruleBudget), { neutralizeRule: true });
+        if (body) {
+          const compactBody = body.replace(/\n{3,}/g, '\n\n').trim();
+          rLines.push('  ' + compactBody.split('\n').join('\n  '));
+          ruleBudget -= compactBody.length;
+        }
+      }
+    }
+    parts.push(rLines.join('\n'));
+  }
+
+  if (matched?.merged?.length) {
+    const mLines = ['\n#### 2. 当前任务精准匹配 (规则 / 技能 / 记忆)'];
+    for (const { kindLabel, entry } of matched.merged) {
+      const label = entry.name ? `${entry.name} (\`${entry.path}\`)` : `\`${entry.path}\``;
+      const desc = String(entry.description || entry.summary || entry.title || '').replace(/\s+/g, ' ').trim();
+      mLines.push(`- [${kindLabel}] ${label}${desc ? ` — ${desc.slice(0, 90)}` : ''}`);
+    }
+    parts.push(mLines.join('\n'));
+  }
+
+  // 本地技能目录紧凑索引
+  const skillsCatalog = collectSkillsSummary(workCwd, opts, '', { compact: true, includeContent: false });
+  if (skillsCatalog) {
+    parts.push(
+      `\n#### 3. 本地技能目录 (命中领域任务时请调 \`get_context(kind="skills", query="<技能名>", includeContent=true)\` 加载完整 SOP)\n${skillsCatalog}`
+    );
+  }
+
+  // 本地扩展 MCP 服务及工具清单 + 持久化记忆概览
+  const extMcpLines = [
+    '\n#### 4. 本地已启用扩展 MCP 服务与持久化记忆',
+    '本地第三方 MCP 服务及工具列表（调用前可先用 `mcp_list(server="<服务名>", includeSchema=true)` 查看参数 Schema，再用 `mcp_call` 执行）：',
+    listMcpServersSummary(),
+    `- 本地记忆库: \`${toDisplayPath(primaryWriteDir)}\` (共 ${memoryItems.length} 份；跨会话历史检索可用 \`session_search\`，写入经验用 \`harness_learn\`)`,
+  ];
+  if (indexFiles.length) {
+    const memPreview = readNormalizedHarnessDoc(indexFiles[0], 550);
+    if (memPreview) {
+      extMcpLines.push(`MEMORY.md 概览 (\`${toContextPath(indexFiles[0], workCwd)}\`):\n${memPreview}`);
+    }
+  }
+  parts.push(extMcpLines.join('\n'));
+
+  return sanitizeToolOutputForWeb(parts.join('\n')).slice(0, 13000);
+}
+
 async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args }) {
   const toolName = String(tool || '').trim();
   const safeArgs = args && typeof args === 'object' ? args : {};
@@ -3784,8 +4391,9 @@ async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args })
   };
 
   // 若用户在 IDE 中已明确取消该轮任务，拦截延迟到达的写入/命令工具，防止后台网页残余调用修改工作区
-  const MUTATING_TOOLS = new Set(['edit_file', 'write_file', 'delete_file', 'run_command']);
-  if (resolution.wasCancelled && MUTATING_TOOLS.has(toolName)) {
+  const MUTATING_TOOLS = new Set(['edit_file', 'write_file', 'undo_edit', 'delete_file', 'run_command', 'harness_learn', 'mcp_call']);
+  const isMutatingScript = toolName === 'execute_script' && safeArgs.allowWrites === true;
+  if (resolution.wasCancelled && (MUTATING_TOOLS.has(toolName) || isMutatingScript)) {
     log(`[WebMCP] 拦截已取消会话的延迟写操作 tool=${toolName} sid=${boundShortSid || effectiveSessionId}`);
     return {
       ok: false,
@@ -3860,6 +4468,17 @@ async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args })
       reportProgress({ status: 'failed', title: initialTitle });
       return { ok: false, isError: true, text: perm.reason || `当前模式禁止调用 ${toolName}` };
     }
+
+    // 新对话首次调用任意 MCP 工具时（无论纯网页直开还是 IDE 发起，若未主动先调 get_context），自动抢占单次冷启动注入槽位
+    const shouldInjectAutoBootstrap = claimAutoBootstrapSlot({
+      toolName,
+      safeArgs,
+      sessionBinding,
+      effectiveSessionId,
+      mcpSessionId,
+      workCwd,
+      isSubagent: execContext.isSubagent,
+    });
 
     // Ask-mode approval: wait synchronously up to 42s right inside VS Code; if still pending, fall back to confirm_action
     if (task && requiresAskModeApproval(toolName, safeArgs, execContext)) {
@@ -3952,8 +4571,22 @@ async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args })
       });
     }
 
-    let sanitizedText = sanitizeToolOutputForWeb(String(res.output || '')).slice(0, 22500);
+    const maxOutCap = Math.max(22500, Number(res.maxWebOutputChars || 22500));
+    let sanitizedText = sanitizeToolOutputForWeb(String(res.output || '')).slice(0, maxOutCap);
     const harnessExtras = [];
+
+    // Harness 0: 新会话首调自动冷启动注入（常驻 Rules + 本地 Skills 目录 + 本地扩展 MCP 工具清单 + MEMORY 概览）
+    if (shouldInjectAutoBootstrap) {
+      try {
+        const autoBootBlock = buildAutoBootstrapDigest(workCwd, execContext);
+        if (autoBootBlock) {
+          harnessExtras.push(autoBootBlock);
+          log(`[WebMCP Harness] 新会话首调自动注入 Harness 上下文 (tool=${toolName} match=${resolution.matchedBy} session=${effectiveSessionId.slice(0, 14)})`);
+        }
+      } catch (bootErr) {
+        log(`[WebMCP Harness] 首调自动注入构建异常: ${bootErr.message}`);
+      }
+    }
 
     // Harness 1: Break-Loop 熔断检测（连续 edit/工具报错或空转只读循环时注入止损指令）
     const loopGuardRes = evaluateBatchLoopGuard(guardHolder, [res]);
@@ -3996,7 +4629,8 @@ async function handleIncomingRemoteMcpCall({ callId, mcpSessionId, tool, args })
     }
 
     if (harnessExtras.length) {
-      sanitizedText = `${sanitizedText}\n\n---\n${harnessExtras.join('\n\n')}`.slice(0, 24000);
+      const combinedCap = Math.max(24000, maxOutCap, shouldInjectAutoBootstrap ? 32000 : 24000);
+      sanitizedText = `${sanitizedText}\n\n---\n${harnessExtras.join('\n\n')}`.slice(0, combinedCap);
     }
 
     return {
@@ -4764,70 +5398,28 @@ const server = http.createServer(async (req, res) => {
 
       const prevSessionMode = newChat ? null : sessionLastUiMode.get(targetSessionId);
       sessionLastUiMode.set(targetSessionId, uiMode);
-
-      const researchHint = detectMultiModuleResearchHint(rawPrompt);
-      let contextHints = '';
-      let alwaysApplyRules = [];
-      let followUpHints = '';
-      if (useNativeMcp) {
-        try {
-          const cleanForRoute = stripInjectedUserPrefixes(rawPrompt).cleanText || rawPrompt;
-          const rulesItems = listRuleEntries(taskCwd, protocolOpts).items;
-          const skillsItems = listSkillEntries(taskCwd, protocolOpts).items;
-          const memoryItems = listMemoryEntries(taskCwd, protocolOpts).entries;
-          alwaysApplyRules = selectAlwaysApplyRules(rulesItems, { maxItems: 12 });
-          if (injectProtocol) {
-            contextHints = buildContextHintsBlock({
-              rawPrompt: cleanForRoute,
-              rulesItems,
-              skillsItems,
-              memoryItems,
-              maxTotal: 4,
-            });
-          } else {
-            // 续轮提问若精准命中新技能/规则，给一条极简路径提示，避免漏用专业 Skill
-            const matched = matchContextEntries({
-              rawPrompt: cleanForRoute,
-              rulesItems,
-              skillsItems,
-              memoryItems,
-              maxRules: 1,
-              maxSkills: 2,
-              maxMemory: 0,
-              maxTotal: 2,
-              minScore: 5.5,
-            });
-            if (matched.merged.length) {
-              const tags = matched.merged.map(
-                ({ kindLabel, entry }) => `[${kindLabel}] ${entry.name ? `${entry.name} ` : ''}\`${entry.path}\``
-              );
-              followUpHints = `[可能命中的本地技能/规则: ${tags.join(' | ')}（按需 read_file 或 get_context 加载正文）]`;
-            }
-          }
-        } catch {}
+      if (newChat) {
+        autoBootstrappedBoundSessions.delete(targetSessionId);
       }
 
       const modeChangeNotice =
         !injectProtocol && prevSessionMode && prevSessionMode !== uiMode
           ? buildModeChangeNotice(prevSessionMode, uiMode)
           : '';
-      const mcpFollowUpPrefix = [modeChangeNotice, followUpHints].filter(Boolean).join('\n');
       let preservedTaskBrief = '';
       if (useNativeMcp && injectProtocol && body.preserveTaskState) {
         try {
           preservedTaskBrief = formatTaskStateForHandoff(loadTaskState(targetSessionId, uiMode));
         } catch (_) {}
       }
+      // 仅保留单行轻量级会话锚点 [ZeroG Workspace: sid=... | cwd=... | mode=...]，所有规则/技能/扩展 MCP 统一由 MCP 首调自动注入
       const firstPrompt = useNativeMcp
         ? injectProtocol
           ? `${buildMcpSessionAnchor(taskCwd, shortSid, uiMode, {
-              alwaysApplyRules,
-              contextHints,
-              researchHint,
               taskStateBrief: preservedTaskBrief,
             })}\n\n${rawPrompt}`
-          : mcpFollowUpPrefix
-            ? `[ZeroG Workspace: sid=${shortSid} | cwd=${toDisplayPath(taskCwd)} | mode=${uiMode}]\n${mcpFollowUpPrefix}\n---\n\n${rawPrompt}`
+          : modeChangeNotice
+            ? `[ZeroG Workspace: sid=${shortSid} | cwd=${toDisplayPath(taskCwd)} | mode=${uiMode}]\n${modeChangeNotice}\n---\n\n${rawPrompt}`
             : `[ZeroG Workspace: sid=${shortSid} | mode=${uiMode}]\n---\n\n${rawPrompt}`
         : rawPrompt;
 

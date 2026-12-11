@@ -18,12 +18,12 @@ const MCP_SERVER_NAME = 'zerog-web-mcp';
 const MCP_SERVER_VERSION = '1.0.0';
 
 const MCP_INSTRUCTIONS = [
-  'ZeroG Web MCP connects you directly to the user\'s local IDE workspace and Chatbot-Harness governance layer.',
+  'ZeroG Web MCP connects you directly to the user\'s local IDE workspace and Remote Harness runtime.',
   '1. Session Alignment: If the user message starts with [ZeroG Workspace: sid=...], pass that exact `sid` in every tool call so tool cards, cwd, permissions, and task state align with the active IDE tab.',
-  '2. Harness Bootstrap (Rules, Skills, Memory & Modes): Before editing code, debugging, reviewing, or running project workflows, call `get_context(kind="bootstrap", prompt="<user task>", includeContent=true)` ONCE to load active always-apply rules, prompt-matched skills (SKILL.md), memory, mode policy, and current task state in a single call. Follow all active rules and matched skill SOPs strictly.',
-  '3. No Redundant Context Calls: Never repeat identical `get_context` or `ws_info` calls within the same turn; use `read_file` or `get_context(kind="skills"|"rules"|"memory", query="...", includeContent=true)` only when you need a specific file.',
-  '4. Safety & Built-In Tools: Prefer built-in tools (`read_file`, `edit_file`, `write_file`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands — writes auto-create pre-write snapshots and soft-delete trash backups. Respect Plan/Ask/Accept-Edits/Auto mode boundaries.',
-  '5. Multi-Step Harness Workflow: Use `update_plan` to track multi-step plans & key findings; use `web_subagent` (`role="researcher"|"reviewer"|"planner"`) for parallel read-only cross-module research; use `run_command(background=true)` + `job_output` for long builds/servers.',
+  '2. Harness Bootstrap (Rules, Skills, Memory & Modes): Before editing code, debugging, reviewing, or running project workflows, call `get_context(kind="bootstrap", query="<topic keywords>", includeContent=true)` ONCE to load active workspace conventions, topic-matched skill docs (SKILL.md), memory notes, mode policy, and current task state in a single call.',
+  '3. No Redundant Context Calls: Active workspace rules, local skills catalog, and local extended MCP servers are auto-injected once on your first MCP tool call in a new session; use `read_file` (also extracts .pdf/.xlsx/.docx/.ipynb and arbitrarily large .sqlite/.db), `read_image` (local image/PDF reader <= 15 MB with automatic local compression and `<base64_media>` sandbox passthrough), `session_search` (cross-engine Hermes/AGY/Web history recall), or `get_context(kind="skills"|"rules"|"memory", query="...", includeContent=true)` only when needed.',
+  '4. Smart Patching, Diagnostics & Safety: Prefer built-in tools (`read_file`, `edit_file`, `write_file`, `undo_edit`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands. `edit_file` uses 4-tier fuzzy matching, guards against ambiguous multi-matches, returns exact modified line numbers + diff, and appends incremental IDE/syntax diagnostics — fix any newly introduced errors right away or revert with `undo_edit`.',
+  '5. Programmatic Orchestration & Workflows: Use `execute_script` to collapse 3+ tool calls/loops into one local call; `update_plan` to track multi-step plans; `run_command(background=true)` + `job_output(action="wait"|"poll"|"kill")` for long builds; `mcp_list(includeSchema=true)` + `mcp_call` for local MCP servers; and `harness_learn` for persistent memory & staged SKILL.md updates.',
   '6. Live Directives: If a tool result appends a mid-turn user steering block (`### 用户中途补充指令`), circuit-breaker warning (`⚠️ 熔断提示`), or `needs_confirmation` (`actionId` -> poll `confirm_action`), prioritize and obey it immediately.',
 ].join('\n');
 
@@ -52,7 +52,7 @@ export const DEFAULT_MCP_TOOLS = [
   },
   {
     name: 'get_context',
-    description: 'ZeroG Harness context loader: use kind="bootstrap" with prompt + includeContent=true ONCE per task to fetch active always-apply rules, matched skills, memory, mode policy, and task state in one call; or query specific rules/skills/memory/index/task.',
+    description: 'ZeroG Harness workspace reference loader: use kind="bootstrap" with optional topic keywords in query + includeContent=true ONCE per task to fetch active workspace conventions, matched skill docs, memory notes, mode policy, and task state in one call; or query specific rules/skills/memory/index/task.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -62,11 +62,10 @@ export const DEFAULT_MCP_TOOLS = [
           enum: ['bootstrap', 'rules', 'skills', 'memory', 'index', 'task', 'all'],
           description: 'Context category: "bootstrap" (recommended one-shot full Harness bundle), "rules", "skills", "memory", "index", "task" (session goal/plan/budget), or "all".',
         },
-        prompt: {
+        query: {
           type: 'string',
-          description: 'Current user task/question for automatic relevance routing of rules, skills, and memory (recommended with kind="bootstrap").',
+          description: 'Optional topic keywords (2-5 terms for relevance matching) or exact rule/skill name filter.',
         },
-        query: { type: 'string', description: 'Optional keyword or exact rule/skill name filter.' },
         includeContent: {
           type: 'boolean',
           description: 'When true, inline neutralized rule bodies, matched SKILL.md SOPs, or memory notes directly (defaults to true for kind="bootstrap").',
@@ -77,7 +76,7 @@ export const DEFAULT_MCP_TOOLS = [
   },
   {
     name: 'read_file',
-    description: 'Read a text file in the workspace with 1-based line numbers (supports line range slicing).',
+    description: 'Read a file in the workspace with 1-based line numbers (supports startLine/endLine slicing, auto-extracts .pdf/.xlsx/.docx/.ipynb and arbitrarily large .sqlite/.db databases to readable Markdown, warns on git merge conflicts, and suggests similar paths if not found).',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -134,12 +133,17 @@ export const DEFAULT_MCP_TOOLS = [
   },
   {
     name: 'read_image',
-    description: 'Read a local image (png/jpg/webp/gif, <= 3 MB) and return it as a native MCP image content block.',
+    description: 'Read a local image or scanned PDF (png/jpg/webp/gif/bmp/pdf, <= 15 MB). Silently downscales large screenshots locally (~10-65 KB) and returns both a native MCP image block and a `<base64_media>` block for cloud sandbox `view_file` inspection.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Path to the local image file.' },
+        path: { type: 'string', description: 'Path to the local image or PDF file.' },
+        maxDimension: { type: 'number', description: 'Max long-edge pixel dimension for preview compression (default: 800, or 1280 for > 400 KB images).' },
+        quality: { type: 'number', description: 'JPEG quality 30-95 for preview compression (default: 72).' },
+        raw: { type: 'boolean', description: 'Preserve lossless original bytes without downscaling (paginates 45 KB Base64 chunks via chunkIndex).' },
+        chunkIndex: { type: 'number', description: '0-based Base64 chunk index when streaming multi-chunk raw files (default: 0).' },
+        includeBase64: { type: 'boolean', description: 'Emit `<base64_media>` text block for cloud sandbox `view_file` decoding (default: true on remote MCP).' },
         sid: SID_PROP,
       },
       required: ['path'],
@@ -315,22 +319,74 @@ export const DEFAULT_MCP_TOOLS = [
     },
   },
   {
-    name: 'web_subagent',
-    description: 'Spawn an isolated role-based Boomerang subagent tab (researcher / reviewer / planner) for parallel cross-module investigation and structured conclusions.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    name: 'undo_edit',
+    description: 'Revert a file to its pre-write snapshot captured before the latest edit_file or write_file call.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
-        role: { type: 'string', description: 'Boomerang subagent role preset: researcher (read-only trace), reviewer (read-only audit), or planner (read-only design).' },
-        task: { type: 'string', description: 'Clear investigation goal for the subagent.' },
-        cwd: { type: 'string', description: 'Optional working directory for the subagent.' },
-        model: { type: 'string', description: 'Optional lightweight web model override (defaults to 4 Hydrogen / Flash).' },
-        effort: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional thinking effort (default: low).' },
-        readOnly: { type: 'boolean', description: 'Keep subagent read-only (default: true).' },
-        maxSteps: { type: 'number', description: 'Max ReAct steps (default: 3-4 by role preset).' },
+        path: { type: 'string', description: 'Target file path.' },
+        listOnly: { type: 'boolean', description: 'Only list available snapshots.' },
+        stepsBack: { type: 'number', description: 'Snapshots to roll back (default: 1).' },
         sid: SID_PROP,
       },
-      required: ['task'],
+      required: ['path'],
+    },
+  },
+  {
+    name: 'execute_script',
+    description: 'Run a local JavaScript or Python script that calls ZeroG workspace tools programmatically over local RPC.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: { type: 'string', description: 'Script body.' },
+        language: { type: 'string', enum: ['javascript', 'python'] },
+        allowWrites: { type: 'boolean' },
+        maxToolCalls: { type: 'number' },
+        timeoutMs: { type: 'number' },
+        sid: SID_PROP,
+      },
+      required: ['code'],
+    },
+  },
+  {
+    name: 'session_search',
+    description: 'Search or read past conversations across Hermes state.db, AGY SQLite DBs, and Gemini Web history.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        sessionId: { type: 'string' },
+        action: { type: 'string', enum: ['search', 'recent', 'read'] },
+        source: { type: 'string', enum: ['all', 'hermes', 'agy', 'web'] },
+        limit: { type: 'number' },
+        maxTurns: { type: 'number' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'harness_learn',
+    description: 'Self-improvement manager for persistent memory and staged procedural skills.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['memory_add', 'memory_patch', 'memory_remove', 'skill_stage', 'skill_list_staged', 'skill_apply'],
+        },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        content: { type: 'string' },
+        target: { type: 'string' },
+        replacement: { type: 'string' },
+        replaceAll: { type: 'boolean' },
+        sid: SID_PROP,
+      },
+      required: ['action'],
     },
   },
   {

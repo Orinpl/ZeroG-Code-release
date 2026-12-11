@@ -17,14 +17,16 @@ export const READ_ONLY_TOOLS = new Set([
   'job_output',
   'confirm_action',
   'mcp_list',
-  'web_subagent',
   'update_plan',
+  'session_search',
+  'execute_script',
 ]);
 
 export const WRITE_TOOLS = new Set([
   'edit_file',
   'write_file',
   'delete_file',
+  'undo_edit',
 ]);
 
 export const MODE_POLICIES = {
@@ -202,6 +204,39 @@ export function evaluateToolPermission(toolName, args = {}, execContext = {}) {
       code: 'PLAN_MODE_READ_ONLY',
       reason: `当前处于 Plan（只读规划）模式，已拦截 ${name}。请先基于已查证的代码输出完整方案与改动清单，等待用户确认并切出 Plan 模式后再修改文件。`,
     };
+  }
+
+  if (name === 'execute_script' && effectiveReadOnly) {
+    const lang = String(args.language || args.lang || 'javascript').trim().toLowerCase();
+    if (args.allowWrites === true || lang === 'python' || lang === 'py') {
+      return {
+        allowed: false,
+        code: 'PLAN_MODE_SCRIPT_READ_ONLY',
+        reason: '当前处于只读模式（Plan / 子代理），execute_script 仅允许默认只读 JavaScript 沙盒（allowWrites=false），禁止开启写入或非沙盒解释器。',
+      };
+    }
+  }
+
+  if (name === 'harness_learn' && effectiveReadOnly) {
+    const act = String(args.action || '').trim().toLowerCase();
+    if (act !== 'skill_list_staged') {
+      return {
+        allowed: false,
+        code: 'PLAN_MODE_READ_ONLY',
+        reason: `当前处于只读模式，已拦截 harness_learn(${act || 'write'})。`,
+      };
+    }
+  }
+
+  if (name === 'job_output' && effectiveReadOnly) {
+    const act = String(args.action || 'poll').trim().toLowerCase();
+    if (act === 'kill' || act === 'write') {
+      return {
+        allowed: false,
+        code: 'PLAN_MODE_READ_ONLY',
+        reason: `当前处于只读模式，job_output 仅允许 list/poll/wait，已拦截 action="${act}"。`,
+      };
+    }
   }
 
   if (name === 'run_command') {

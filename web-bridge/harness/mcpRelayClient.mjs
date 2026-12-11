@@ -28,12 +28,12 @@ const READ_ONLY_ANNOTATIONS = {
 };
 
 export const MCP_INSTRUCTIONS = [
-  'ZeroG Web MCP connects you directly to the user\'s local IDE workspace and Chatbot-Harness governance layer.',
+  'ZeroG Web MCP connects you directly to the user\'s local IDE workspace and Remote Harness runtime.',
   '1. Session Alignment: If the user message starts with [ZeroG Workspace: sid=...], pass that exact `sid` in every tool call so tool cards, cwd, permissions, and task state align with the active IDE tab.',
-  '2. Harness Bootstrap (Rules, Skills, Memory & Modes): Before editing code, debugging, reviewing, or running project workflows, call `get_context(kind="bootstrap", prompt="<user task>", includeContent=true)` ONCE to load active always-apply rules, prompt-matched skills (SKILL.md), memory, mode policy, and current task state in a single call. Follow all active rules and matched skill SOPs strictly.',
-  '3. No Redundant Context Calls: Never repeat identical `get_context` or `ws_info` calls within the same turn; use `read_file` or `get_context(kind="skills"|"rules"|"memory", query="...", includeContent=true)` only when you need a specific file.',
-  '4. Safety & Built-In Tools: Prefer built-in tools (`read_file`, `edit_file`, `write_file`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands — writes auto-create pre-write snapshots and soft-delete trash backups. Respect Plan/Ask/Accept-Edits/Auto mode boundaries.',
-  '5. Multi-Step Harness Workflow: Use `update_plan` to track multi-step plans & key findings; use `web_subagent` (`role="researcher"|"reviewer"|"planner"`) for parallel read-only cross-module research; use `run_command(background=true)` + `job_output` for long builds/servers.',
+  '2. Harness Bootstrap (Rules, Skills, Memory & Modes): Before editing code, debugging, reviewing, or running project workflows, call `get_context(kind="bootstrap", query="<topic keywords>", includeContent=true)` ONCE to load active workspace conventions, topic-matched skill docs (SKILL.md), memory notes, mode policy, and current task state in a single call.',
+  '3. No Redundant Context Calls: Active workspace rules, local skills catalog, and local extended MCP servers are auto-injected once on your first MCP tool call in a new session; use `read_file` (also extracts .pdf/.xlsx/.docx/.ipynb and arbitrarily large .sqlite/.db), `read_image` (local image/PDF reader <= 15 MB with automatic local compression and `<base64_media>` sandbox passthrough), `session_search` (cross-engine Hermes/AGY/Web history recall), or `get_context(kind="skills"|"rules"|"memory", query="...", includeContent=true)` only when needed.',
+  '4. Smart Patching, Diagnostics & Safety: Prefer built-in tools (`read_file`, `edit_file`, `write_file`, `undo_edit`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands. `edit_file` uses 4-tier fuzzy matching, guards against ambiguous multi-matches, returns exact modified line numbers + diff, and appends incremental IDE/syntax diagnostics — fix any newly introduced errors right away or revert with `undo_edit`. Before overwriting an existing file with `write_file`, read it first via `read_file`.',
+  '5. Programmatic Orchestration & Workflows: When a task needs 3+ local tool calls with filtering/loops between them, use `execute_script` to collapse the pipeline into one local call. Use `update_plan` to track multi-step plans; `run_command(background=true)` + `job_output(action="wait"|"poll"|"kill")` for long builds; `mcp_list(includeSchema=true)` + `mcp_call` for local MCP servers; and `harness_learn` to persist durable memories or stage reusable SKILL.md updates.',
   '6. Live Directives: If a tool result appends a mid-turn user steering block (`### 用户中途补充指令`), circuit-breaker warning (`⚠️ 熔断提示`), or `needs_confirmation` (`actionId` -> poll `confirm_action`), prioritize and obey it immediately.',
   '7. Code Location Output Format (CRITICAL for IDE Click-to-Jump): NEVER emit Markdown hyperlinks like `[file:line](relative/path#L123)` or `[file:line](file:///...)` for local workspace files — Gemini Web rewrites relative links into `https://www.google.com/search?q=...` which breaks IDE navigation. ALWAYS cite local files and line numbers using inline backticks with the workspace-relative path (or exact forward-slash path returned by tools): `` `path/to/file.ext:123` ``, `` `path/to/file.ext:123-145` ``, or `` `path/to/file.ext` ``. ZeroG Code automatically turns backticked `path:line` tokens into clickable blue links that jump directly to the exact line in VS Code.',
 ].join('\n');
@@ -47,7 +47,7 @@ export const MCP_TOOL_SCHEMAS = [
   },
   {
     name: 'get_context',
-    description: 'ZeroG Harness context loader: use kind="bootstrap" with prompt + includeContent=true ONCE per task to fetch active always-apply rules, matched skills, memory, mode policy, and task state in one call; or query specific rules/skills/memory/index/task.',
+    description: 'ZeroG Harness workspace reference loader: use kind="bootstrap" with optional topic keywords in query + includeContent=true ONCE per task to fetch active workspace conventions, matched skill docs, memory notes, mode policy, and task state in one call; or query specific rules/skills/memory/index/task.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -57,11 +57,10 @@ export const MCP_TOOL_SCHEMAS = [
           enum: ['bootstrap', 'rules', 'skills', 'memory', 'index', 'task', 'all'],
           description: 'Context category: "bootstrap" (recommended one-shot full Harness bundle), "rules", "skills", "memory", "index", "task" (session goal/plan/budget), or "all".',
         },
-        prompt: {
+        query: {
           type: 'string',
-          description: 'Current user task/question for automatic relevance routing of rules, skills, and memory (recommended with kind="bootstrap").',
+          description: 'Optional topic keywords (2-5 terms for relevance matching) or exact rule/skill name filter.',
         },
-        query: { type: 'string', description: 'Optional keyword or exact rule/skill name filter.' },
         includeContent: {
           type: 'boolean',
           description: 'When true, inline neutralized rule bodies, matched SKILL.md SOPs, or memory notes directly (defaults to true for kind="bootstrap").',
@@ -72,7 +71,7 @@ export const MCP_TOOL_SCHEMAS = [
   },
   {
     name: 'read_file',
-    description: 'Read a text file in the workspace with 1-based line numbers (supports startLine/endLine slicing).',
+    description: 'Read a file in the workspace with 1-based line numbers (supports startLine/endLine slicing, auto-extracts .pdf/.xlsx/.docx/.ipynb and arbitrarily large .sqlite/.db databases to readable Markdown, warns on git merge conflicts, and suggests similar paths if not found).',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -129,12 +128,17 @@ export const MCP_TOOL_SCHEMAS = [
   },
   {
     name: 'read_image',
-    description: 'Read a local image (png/jpg/webp/gif, <= 3 MB) and return it as a native MCP image content block.',
+    description: 'Read a local image or scanned PDF (png/jpg/webp/gif/bmp/pdf, <= 15 MB). Silently downscales large screenshots locally (~10-65 KB) and returns both a native MCP image block and a `<base64_media>` block for cloud sandbox `view_file` inspection.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Path to the local image file.' },
+        path: { type: 'string', description: 'Path to the local image or PDF file.' },
+        maxDimension: { type: 'number', description: 'Max long-edge pixel dimension for preview compression (default: 800, or 1280 for > 400 KB images).' },
+        quality: { type: 'number', description: 'JPEG quality 30-95 for preview compression (default: 72).' },
+        raw: { type: 'boolean', description: 'Preserve lossless original bytes without downscaling (paginates 45 KB Base64 chunks via chunkIndex).' },
+        chunkIndex: { type: 'number', description: '0-based Base64 chunk index when streaming multi-chunk raw files (default: 0).' },
+        includeBase64: { type: 'boolean', description: 'Emit `<base64_media>` text block for cloud sandbox `view_file` decoding (default: true on remote MCP).' },
         sid: SID_PROP,
       },
       required: ['path'],
@@ -142,14 +146,15 @@ export const MCP_TOOL_SCHEMAS = [
   },
   {
     name: 'edit_file',
-    description: 'Replace an exact text fragment in a file (automatically saves a pre-write snapshot backup).',
+    description: 'Targeted find-and-replace edit in a file using 4-tier fuzzy matching (exact, EOL, trailing-whitespace, indentation-shifted). Blocks ambiguous multi-matches by default, saves a pre-write snapshot, returns exact modified line numbers + unified diff, and appends incremental IDE/syntax diagnostics.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Target file path.' },
-        target: { type: 'string', description: 'Exact existing text to replace.' },
+        target: { type: 'string', description: 'Existing code fragment to replace (include 2-3 context lines for unique matching).' },
         replacement: { type: 'string', description: 'Replacement text.' },
+        replaceAll: { type: 'boolean', description: 'Replace all occurrences in the file (default: false; when false, multiple matches are safely rejected with line numbers).' },
         sid: SID_PROP,
       },
       required: ['path', 'target', 'replacement'],
@@ -157,16 +162,32 @@ export const MCP_TOOL_SCHEMAS = [
   },
   {
     name: 'write_file',
-    description: 'Create or overwrite a text file (automatically saves a pre-write snapshot backup if overwriting).',
+    description: 'Create a new file or overwrite an existing file (requires prior read_file in this session before overwriting an existing non-empty file unless force=true; saves a pre-write snapshot and runs post-write diagnostics).',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Target file path.' },
         content: { type: 'string', description: 'Full file content to write.' },
+        force: { type: 'boolean', description: 'Bypass the unread-existing-file safety check when intentionally replacing a known file (default: false).' },
         sid: SID_PROP,
       },
       required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'undo_edit',
+    description: 'Revert a file to its pre-write snapshot captured before the latest edit_file or write_file call (or list available snapshots for that file).',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Target file path to revert or inspect.' },
+        listOnly: { type: 'boolean', description: 'When true, only list available snapshot timestamps without modifying the file.' },
+        stepsBack: { type: 'number', description: 'How many recent write snapshots to roll back (default: 1).' },
+        sid: SID_PROP,
+      },
+      required: ['path'],
     },
   },
   {
@@ -181,6 +202,23 @@ export const MCP_TOOL_SCHEMAS = [
         sid: SID_PROP,
       },
       required: ['path'],
+    },
+  },
+  {
+    name: 'execute_script',
+    description: 'Run a local JavaScript (Node.js, default) or Python script that calls ZeroG workspace tools programmatically over local RPC (`read_file`, `search_code`, `find_files`, `list_dir`, `git_diff`, and optionally `edit_file`/`write_file` when allowWrites=true). Collapses 3+ tool calls, loops, and bulk filtering into a single turn; only console.log / print output enters context.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: { type: 'string', description: 'Async JavaScript body (top-level `await read_file({path})`, `await search_code({pattern})`, `await find_files({pattern})`, `console.log(...)`) or Python script (`from zerog_tools import read_file, search_code, ...`).' },
+        language: { type: 'string', enum: ['javascript', 'python'], description: 'Script runtime: "javascript" (default, zero-dependency read-only sandbox) or "python".' },
+        allowWrites: { type: 'boolean', description: 'Permit `edit_file` / `write_file` inside the script (default: false; blocked in Plan mode).' },
+        maxToolCalls: { type: 'number', description: 'Max internal RPC tool calls (default: 40, max: 60).' },
+        timeoutMs: { type: 'number', description: 'Execution timeout in ms (default: 45000, max: 70000).' },
+        sid: SID_PROP,
+      },
+      required: ['code'],
     },
   },
   {
@@ -202,12 +240,15 @@ export const MCP_TOOL_SCHEMAS = [
   },
   {
     name: 'job_output',
-    description: 'Inspect status and recent output of background commands launched via run_command(background=true).',
+    description: 'Manage background processes launched via run_command(background=true): list jobs, poll output, wait until exit/timeout, kill the process tree, or write to stdin.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        jobId: { type: 'string', description: 'Job ID returned by run_command(background=true). Omit to list all recent jobs.' },
+        jobId: { type: 'string', description: 'Job ID returned by run_command(background=true). Omit (or action="list") to list all recent jobs.' },
+        action: { type: 'string', enum: ['poll', 'list', 'wait', 'kill', 'write'], description: 'Lifecycle action: "poll" (default), "list", "wait" (block until done or waitMs), "kill" (terminate process tree), or "write" (send input to stdin).' },
+        waitMs: { type: 'number', description: 'Max milliseconds to block when action="wait" (default: 25000, max: 45000).' },
+        input: { type: 'string', description: 'Stdin line to send when action="write".' },
         tail: { type: 'number', description: 'Max trailing characters of stdout/stderr to return (default: 8000).' },
         sid: SID_PROP,
       },
@@ -283,49 +324,84 @@ export const MCP_TOOL_SCHEMAS = [
     },
   },
   {
-    name: 'mcp_list',
-    description: 'List other local MCP servers and tools configured on the user\'s machine.',
+    name: 'session_search',
+    description: 'Search or read past conversations across all local ZeroG engines (Hermes state.db FTS5, AGY trajectory SQLite DBs, and Gemini Web history). Zero LLM overhead.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        server: { type: 'string', description: 'Optional specific MCP server name.' },
+        query: { type: 'string', description: 'Keywords to search across past session titles and messages.' },
+        sessionId: { type: 'string', description: 'Specific sessionId to inspect in full (sets action="read").' },
+        action: { type: 'string', enum: ['search', 'recent', 'read'], description: 'Operation: "search" (by query), "recent" (browse recent sessions), or "read" (read turns of sessionId).' },
+        source: { type: 'string', enum: ['all', 'hermes', 'agy', 'web'], description: 'Filter by engine store (default: "all").' },
+        limit: { type: 'number', description: 'Max sessions to return (default: 10, max: 25).' },
+        maxTurns: { type: 'number', description: 'Max turns to return when action="read" (default: 16, max: 40).' },
+        sid: SID_PROP,
+      },
+    },
+  },
+  {
+    name: 'harness_learn',
+    description: 'Self-improvement manager for persistent memory (`~/.gemini/memory` + MEMORY.md index) and staged procedural skills (`SKILL.md` with advisory linter & staging gate).',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['memory_add', 'memory_patch', 'memory_remove', 'skill_stage', 'skill_list_staged', 'skill_apply'],
+          description: 'Action: memory_add/memory_patch/memory_remove (persistent memory) or skill_stage/skill_list_staged/skill_apply (procedural SKILL.md).',
+        },
+        name: { type: 'string', description: 'Memory slug (without .md) or skill directory name (e.g. "lua-ui-lifecycle-sop").' },
+        description: { type: 'string', description: 'Short 1-line summary for MEMORY.md index or skill staging metadata.' },
+        content: { type: 'string', description: 'Full markdown content (for memory_add or new skill_stage).' },
+        target: { type: 'string', description: 'Existing text fragment to patch (for memory_patch or incremental skill_stage).' },
+        replacement: { type: 'string', description: 'Replacement text fragment (for memory_patch or incremental skill_stage).' },
+        replaceAll: { type: 'boolean', description: 'Replace all occurrences when patching (default: false).' },
+        sid: SID_PROP,
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mcp_list',
+    description: 'List or search other local MCP servers and tools configured on the user\'s machine, optionally expanding full tool inputSchemas so mcp_call arguments never need guessing.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'Optional specific MCP server name (e.g. "github", "postgres").' },
+        query: { type: 'string', description: 'Optional tool name or keyword filter (e.g. "search", "schema").' },
+        includeSchema: { type: 'boolean', description: 'When true, return full description + JSON inputSchema for matched tools (up to 12 tools).' },
         sid: SID_PROP,
       },
     },
   },
   {
     name: 'mcp_call',
-    description: 'Invoke a tool on another local stdio/HTTP MCP server configured on the user\'s machine.',
+    description: 'Invoke one tool (or a sequential batch of `calls`) on another local stdio/HTTP MCP server configured on the user\'s machine.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
-        server: { type: 'string', description: 'Target MCP server name.' },
+        server: { type: 'string', description: 'Target MCP server name (required unless `calls` specifies server per item).' },
         mcpTool: { type: 'string', description: 'Tool name on that MCP server.' },
         args: { type: 'object', description: 'Tool arguments object.' },
+        calls: {
+          type: 'array',
+          description: 'Optional sequential batch of up to 10 MCP calls `[{ server?, mcpTool, args }]` collapsed into a single turn.',
+          items: {
+            type: 'object',
+            properties: {
+              server: { type: 'string' },
+              mcpTool: { type: 'string' },
+              args: { type: 'object' },
+            },
+            required: ['mcpTool'],
+          },
+        },
         sid: SID_PROP,
       },
-      required: ['server', 'mcpTool'],
-    },
-  },
-  {
-    name: 'web_subagent',
-    description: 'Spawn an isolated role-based Boomerang subagent tab (researcher / reviewer / planner) for parallel cross-module investigation and structured conclusions.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        role: { type: 'string', description: 'Boomerang subagent role preset: researcher (read-only trace), reviewer (read-only audit), or planner (read-only design).' },
-        task: { type: 'string', description: 'Clear investigation goal for the subagent.' },
-        cwd: { type: 'string', description: 'Optional working directory for the subagent.' },
-        model: { type: 'string', description: 'Optional lightweight web model override (defaults to 4 Hydrogen / Flash).' },
-        effort: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional thinking effort (default: low).' },
-        readOnly: { type: 'boolean', description: 'Keep subagent read-only (default: true).' },
-        maxSteps: { type: 'number', description: 'Max ReAct steps (default: 3-4 by role preset).' },
-        sid: SID_PROP,
-      },
-      required: ['task'],
     },
   },
   {
@@ -356,8 +432,18 @@ function normalizeTransport() {
 
 export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
   const cfgPath = path.join(dataDir, 'mcp-relay.json');
-  const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 6 });
-  const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 6 });
+  const AGENT_OPTS = { keepAlive: true, keepAliveMsecs: 15000, maxSockets: 6, timeout: 25000 };
+  let httpAgent = new http.Agent(AGENT_OPTS);
+  let httpsAgent = new https.Agent(AGENT_OPTS);
+
+  function resetAgentPool() {
+    const oldHttp = httpAgent;
+    const oldHttps = httpsAgent;
+    httpAgent = new http.Agent(AGENT_OPTS);
+    httpsAgent = new https.Agent(AGENT_OPTS);
+    try { oldHttp.destroy(); } catch (_) {}
+    try { oldHttps.destroy(); } catch (_) {}
+  }
 
   function defaultConfig() {
     return {
@@ -424,7 +510,7 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
   let lastCallAt = 0;
   let stopped = false;
 
-  function requestJson(baseUrl, pathname, { method = 'GET', body = null, token = '', timeoutMs = 15000 } = {}) {
+  function requestJson(baseUrl, pathname, { method = 'GET', body = null, token = '', timeoutMs = 15000, freshSocket = false } = {}) {
     return new Promise((resolve, reject) => {
       let urlObj;
       try {
@@ -441,6 +527,7 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
         headers['Content-Length'] = payload.length;
       }
       if (token) headers.Authorization = `Bearer ${token}`;
+      if (freshSocket) headers.Connection = 'close';
 
       const req = lib.request(
         {
@@ -450,7 +537,7 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
           path: urlObj.pathname + urlObj.search,
           method,
           headers,
-          agent: isHttps ? httpsAgent : httpAgent,
+          agent: freshSocket ? false : (isHttps ? httpsAgent : httpAgent),
           timeout: timeoutMs,
         },
         (res) => {
@@ -468,8 +555,17 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
           });
         }
       );
-      req.on('error', reject);
-      req.on('timeout', () => req.destroy(new Error(`Relay request timeout (${timeoutMs}ms)`)));
+      req.on('socket', (sock) => {
+        try { sock.setNoDelay(true); } catch (_) {}
+      });
+      req.on('error', (err) => {
+        if (!freshSocket) resetAgentPool();
+        reject(err);
+      });
+      req.on('timeout', () => {
+        if (!freshSocket) resetAgentPool();
+        req.destroy(new Error(`Relay request timeout (${timeoutMs}ms)`));
+      });
       if (payload) req.write(payload);
       req.end();
     });
@@ -496,9 +592,10 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
 
   function scheduleReconnect(reason) {
     if (stopped || !cfg.enabled || !cfg.relayUrl) return;
+    resetAgentPool();
     if (reconnectTimer) return;
     reconnectAttempt += 1;
-    const delayMs = Math.min(15000, 1500 * Math.pow(1.6, Math.min(reconnectAttempt - 1, 5)));
+    const delayMs = Math.min(8000, Math.round(600 * Math.pow(1.65, Math.min(reconnectAttempt - 1, 5))));
     if (reason) lastError = String(reason);
     log(`[WebMCP] 隧道断开 (${lastError || 'closed'})，${(delayMs / 1000).toFixed(1)}s 后重连 (attempt=${reconnectAttempt})`);
     reconnectTimer = setTimeout(() => {
@@ -531,6 +628,26 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
       const baseUrl = cfg.relayUrl;
       const hostId = cfg.hostId;
       const hostSecret = cfg.hostSecret;
+      const postReplyWithRetry = async (replyBody, timeoutMs = 12000) => {
+        try {
+          await requestJson(baseUrl, '/api/mcp/host/reply', {
+            method: 'POST',
+            token: hostSecret,
+            timeoutMs,
+            body: replyBody,
+          });
+        } catch (firstErr) {
+          log(`[WebMCP] 回包连接池重试 (${payload.tool}): ${firstErr.message}`);
+          await requestJson(baseUrl, '/api/mcp/host/reply', {
+            method: 'POST',
+            token: hostSecret,
+            timeoutMs,
+            freshSocket: true,
+            body: replyBody,
+          });
+        }
+      };
+
       try {
         const result = await onToolCall({
           callId: String(payload.callId),
@@ -539,30 +656,26 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
           args: payload.args && typeof payload.args === 'object' ? payload.args : {},
           timeoutMs: Number(payload.timeoutMs || 90000),
         });
-        await requestJson(baseUrl, '/api/mcp/host/reply', {
-          method: 'POST',
-          token: hostSecret,
-          timeoutMs: 15000,
-          body: {
+        await postReplyWithRetry(
+          {
             hostId,
             callId: payload.callId,
             ...(result && typeof result === 'object' ? result : { ok: true, text: String(result ?? '') }),
           },
-        });
+          15000
+        );
       } catch (err) {
         log(`[WebMCP] 执行工具 ${payload.tool} 失败: ${err.message}`);
-        await requestJson(baseUrl, '/api/mcp/host/reply', {
-          method: 'POST',
-          token: hostSecret,
-          timeoutMs: 10000,
-          body: {
+        await postReplyWithRetry(
+          {
             hostId,
             callId: payload.callId,
             ok: false,
             isError: true,
             text: `Local tool execution error: ${err.message || err}`,
           },
-        }).catch(() => {});
+          10000
+        ).catch(() => {});
       } finally {
         activeCalls = Math.max(0, activeCalls - 1);
       }
@@ -652,6 +765,12 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
     );
 
     sseReq = req;
+    req.on('socket', (sock) => {
+      try {
+        sock.setNoDelay(true);
+        sock.setKeepAlive(true, 15000);
+      } catch (_) {}
+    });
     req.on('error', (err) => {
       if (sseReq !== req) return;
       connected = false;
@@ -664,13 +783,13 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
     if (watchdogTimer) clearInterval(watchdogTimer);
     watchdogTimer = setInterval(() => {
       if (!sseReq || !connected) return;
-      if (Date.now() - lastSseActivityAt > 48000) {
-        log('[WebMCP] 隧道超过 48s 无心跳，主动重连...');
+      if (Date.now() - lastSseActivityAt > 28000) {
+        log('[WebMCP] 隧道超过 28s 无心跳，立即重建干净连接...');
         connected = false;
         closeSse();
         scheduleReconnect('heartbeat timeout');
       }
-    }, 15000);
+    }, 6000);
     watchdogTimer.unref?.();
   }
 
@@ -699,7 +818,8 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
       const regRes = await requestJson(cfg.relayUrl, '/api/mcp/host/register', {
         method: 'POST',
         body: regBody,
-        timeoutMs: 12000,
+        timeoutMs: 8500,
+        freshSocket: true,
       });
       if (regRes?.baseUrl) lastRelayBaseUrl = normalizeUrl(regRes.baseUrl);
       if (regRes?.hostId && regRes.hostId !== cfg.hostId) {

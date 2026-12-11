@@ -3,7 +3,7 @@
 本文档覆盖 **ZeroG Code** 全栈 5 大组件的安装、升级、Hermes 双引擎调优与端到端验证步骤：
 1. **Antigravity CLI (`agy`)** — 本地 CLI 引擎底座
 2. **Hermes Agent (`hermes acp`，可选双 CLI 引擎)** — 与 `agy` 独立并行、原生双向会话库转换、统一 Rules/Skills 分发，支持一键性能调优
-3. **ZeroG Code 插件（VS Code / Cursor）** — 预打包文件 [`dist/zerog-code-0.7.40.vsix`](dist/zerog-code-0.7.40.vsix)
+3. **ZeroG Code 插件（VS Code / Cursor）** — 预打包文件 [`dist/zerog-code-0.7.41.vsix`](dist/zerog-code-0.7.41.vsix)
 4. **本地 Web Bridge 守护进程 + MCP 服务** — [`web-bridge/`](web-bridge/)（运行于 `http://127.0.0.1:18765`）
 5. **Chrome MV3 浏览器拓展（`ZeroG Code — Gemini Web Bridge`）** — 预打包文件 [`dist/zerog-code-chrome-extension-2.8.4.zip`](dist/zerog-code-chrome-extension-2.8.4.zip)（解压源码同见 [`web-bridge/chrome-extension/`](web-bridge/chrome-extension/)）
 
@@ -32,7 +32,7 @@
 
 | 产物路径 | 组件 | 版本 | 用途 |
 |---|---|---|---|
-| `dist/zerog-code-0.7.40.vsix` | ZeroG Code VS Code / Cursor 插件 | `0.7.40` | 离线安装到 VS Code / Cursor（Extension ID：`orinpl.zerog-code`） |
+| `dist/zerog-code-0.7.41.vsix` | ZeroG Code VS Code / Cursor 插件 | `0.7.41` | 离线安装到 VS Code / Cursor（Extension ID：`orinpl.zerog-code`） |
 | `dist/zerog-code-chrome-extension-2.8.4.zip` | ZeroG Code — Gemini Web Bridge Chrome 拓展 | `2.8.4` | 解压后在 Chrome `chrome://extensions/` 加载 |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机客户端（可选） | `1.0.0` | 安装到 Android 手机，配合自建 `remote-relay/` 远程操控桌面会话 |
 | `remote-relay/` | ZeroG Remote 自建 VPS 中继服务（可选） | `1.3.0` | 零依赖 Node.js 服务端（支持多用户 `users.json`、原生 Web MCP 网关与一键 `deploy.sh`） |
@@ -108,12 +108,12 @@ agy
 #### 2) 安装 ZeroG Code 插件（VS Code / Cursor）
 ```powershell
 # VS Code
-code --install-extension .\dist\zerog-code-0.7.40.vsix --force
+code --install-extension .\dist\zerog-code-0.7.41.vsix --force
 
 # Cursor（可选）
-cursor --install-extension .\dist\zerog-code-0.7.40.vsix --force
+cursor --install-extension .\dist\zerog-code-0.7.41.vsix --force
 ```
-也可在 VS Code 左侧 **Extensions** 面板右上角 `...` → **Install from VSIX...** 中选择 `dist/zerog-code-0.7.40.vsix`。
+也可在 VS Code 左侧 **Extensions** 面板右上角 `...` → **Install from VSIX...** 中选择 `dist/zerog-code-0.7.41.vsix`。
 
 #### 3) 部署并启动本地 Web Bridge 与 MCP 服务
 ```powershell

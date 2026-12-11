@@ -12,22 +12,27 @@
 
 ---
 
-## 最新版本（`v0.7.40`）
+## 最新版本（`v0.7.41`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.40.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.40` |
+| `dist/zerog-code-0.7.41.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.41` |
 | `dist/zerog-code-chrome-extension-2.8.4.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.8.4` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
 | `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 网关（`server.mjs`、`mcpGateway.mjs` 动态 Harness 指令、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.3.0` |
-| `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 纯原生 MCP 编排/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.4` |
-| `skills/zerog-code-deploy/` | 全栈部署、`-UpdateOnly` 升级与 `-ConfigureHermes` 调优 Skill（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.40` |
-| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与校验 Skill（VPS Relay v1.3.0 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.40` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.40` |
+| `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 23 工具原生 MCP 编排/补丁/文档解析/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.4` |
+| `skills/zerog-code-deploy/` | 全栈部署、`-UpdateOnly` 升级与 `-ConfigureHermes` 调优 Skill（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.41` |
+| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与校验 Skill（VPS Relay v1.3.0 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.41` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.41` |
 
 ---
 
 ## 核心特性
+
+- **23 工具原生 Web MCP Remote Harness、首次调用自动冷启动与隧道断线自愈（`v0.7.41`）**：
+  - **4 级模糊补丁与写后实时 LSP 诊断**：`edit_file`（`patchEngine.mjs`）升级 4 级模糊对齐、防多处误命中与精确行号返回，并在写入后自动汇总语法检查与 VS Code 语言服务实时诊断（`vscode_get_diagnostics`）。
+  - **多模态文档/SQLite 提取与本地图片静默缩图**：`read_file` 原生支持 `.pdf`（3 级零依赖回退）、`.xlsx`、`.docx`、`.ipynb` 及超大型 `.sqlite`/`.db` 提取为可读 Markdown；新增 `read_image`（`<= 15 MB`）本地静默缩图（`~8–65 KB`）与原生图片块 + `<base64_media>` 双通道沙箱直通。
+  - **统一首调自动冷启动、TCP 自愈与合规收敛**：以单行 `[ZeroG Workspace: sid=...]` 锚点配合新会话首次 MCP 调用自动注入一次 Harness 上下文摘要（含 12 分钟独立会话去重）；新增 `ECONNRESET` 坏连接池清理、注册/回包新套接字重试、`15s` TCP Keep-Alive 与 `6s/28s` SSE 探活自愈；移除 `web_subagent`（交由云端原生 Tasks 子任务调度）并将 `get_context` 收敛为关键词 `query` 路由。
 
 - **AGY + Hermes 双 CLI 引擎、SQLite 秒开历史与原生双向会话库转换（`v0.7.34`–`v0.7.40`）**：
   - **Hermes 常驻预热 & SQLite 首屏秒开**：内置常驻 `hermes acp` 与单槽 Standby 预热会话（`agyTabs.hermesKeepAlive`）；打开历史 Hermes 会话直接只读本地 `state.db`（~15–25 ms）秒出完整气泡并后台静默附着 ACP，附带确定性 `zerog-vscode` MCP 指纹（VS Code 重载不再触发 Hermes 重启全部 Editor MCP）、120 ms 本地 HTTP MCP 探活跳过死端口、以及 `session_busy` 自动降级恢复。
