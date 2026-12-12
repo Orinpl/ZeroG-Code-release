@@ -24,7 +24,7 @@ import { createMcpGateway } from './mcpGateway.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.3.0';
+const RELAY_VERSION = '1.4.0';
 
 // ─── Configuration Loading ───
 function loadJsonIfExists(filePath) {
@@ -601,8 +601,9 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 2b. Remote MCP Gateway (Streamable HTTP + OAuth 2.0/2.1 + Desktop Host SSE Tunnel)
+    // 2b. Remote MCP Gateway (Streamable HTTP + OAuth 2.0/2.1 + Desktop Host SSE Tunnel + Multi-Host Router)
     if (
+      pathname === '/mcp' ||
       pathname.startsWith('/mcp/') ||
       pathname.startsWith('/api/mcp/') ||
       pathname.startsWith('/.well-known/') ||

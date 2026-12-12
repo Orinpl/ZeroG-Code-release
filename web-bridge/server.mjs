@@ -2725,11 +2725,24 @@ function shortSidOf(sessionId) {
   return 's' + crypto.createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 5);
 }
 
+function formatAnchoredSid(shortSid) {
+  const s = String(shortSid || '').trim();
+  if (!s || s.includes('@')) return s;
+  try {
+    if (typeof mcpRelay !== 'undefined' && mcpRelay && mcpRelay.isOnline()) {
+      const hostTag = mcpRelay.getShortHostId?.() || '';
+      if (hostTag) return `${s}@${hostTag}`;
+    }
+  } catch (_) {}
+  return s;
+}
+
 function buildMcpSessionAnchor(cwd, shortSid, uiMode, opts = {}) {
   const displayCwd = toDisplayPath(cwd || state.cwd || DEFAULT_CWD);
   const mode = normalizeUiMode(uiMode);
+  const anchoredSid = formatAnchoredSid(shortSid);
   const taskStateBrief = opts?.taskStateBrief ? String(opts.taskStateBrief).trim() : '';
-  const lines = [`[ZeroG Workspace: sid=${shortSid} | cwd=${displayCwd} | mode=${mode}]`];
+  const lines = [`[ZeroG Workspace: sid=${anchoredSid} | cwd=${displayCwd} | mode=${mode}]`];
   if (taskStateBrief) lines.push(`前序任务进度:\n${taskStateBrief}`);
   lines.push('---');
   return lines.join('\n');
@@ -2957,6 +2970,7 @@ class LocalAcpBridge {
         state.sessionId = res.sessionId || state.sessionId;
         state.cwd = targetCwd;
         saveState();
+        try { mcpRelay.syncMeta({ cwd: toDisplayPath(targetCwd) }); } catch (_) {}
         await this._sendRequest('session/set_config_option', {
           sessionId: state.sessionId,
           configId: 'mode',
@@ -2970,6 +2984,7 @@ class LocalAcpBridge {
     state.sessionId = res.sessionId;
     state.cwd = targetCwd;
     saveState();
+    try { mcpRelay.syncMeta({ cwd: toDisplayPath(targetCwd) }); } catch (_) {}
 
     await this._sendRequest('session/set_config_option', {
       sessionId: state.sessionId,
@@ -4100,7 +4115,9 @@ function recordMcpSessionBinding(mcpSessionId, zeroGSid) {
 
 function resolveTargetTaskForMcpCall({ mcpSessionId = '', sid = '', args = {} }) {
   const active = getActiveMainWebTasks();
-  const cleanSid = String(sid || args?.sid || args?._sid || '').trim();
+  const rawSid = String(sid || args?.sid || args?._sid || '').trim();
+  const atIdx = rawSid.lastIndexOf('@');
+  const cleanSid = atIdx > 0 ? rawSid.slice(0, atIdx).trim() : rawSid;
 
   // Layer 1: Explicit sid match (active main/subagent -> recent non-cancelled -> recent cancelled -> persisted sessionRegistry)
   if (cleanSid) {
@@ -4656,6 +4673,10 @@ const mcpRelay = createMcpRelayClient({
   dataDir: DIR,
   log,
   onToolCall: handleIncomingRemoteMcpCall,
+  getHostMeta: () => ({
+    cwd: toDisplayPath(state.cwd || DEFAULT_CWD),
+    bridgeVersion: '0.7.42',
+  }),
 });
 
 // ─── HTTP 路由 ───
@@ -4774,6 +4795,7 @@ const server = http.createServer(async (req, res) => {
 
     // 1.2 Web MCP 远程隧道状态、配置与令牌管理 (/web-mcp/*)
     if (req.method === 'GET' && pathname === '/web-mcp/status') {
+      await mcpRelay.fetchPeers({ force: parsedUrl.searchParams.get('refresh') === '1' }).catch(() => null);
       return sendJson(res, 200, { ok: true, webMcp: mcpRelay.getStatus() });
     }
     if (req.method === 'POST' && pathname === '/web-mcp/config') {
@@ -5413,14 +5435,15 @@ const server = http.createServer(async (req, res) => {
         } catch (_) {}
       }
       // 仅保留单行轻量级会话锚点 [ZeroG Workspace: sid=... | cwd=... | mode=...]，所有规则/技能/扩展 MCP 统一由 MCP 首调自动注入
+      const anchoredSid = formatAnchoredSid(shortSid);
       const firstPrompt = useNativeMcp
         ? injectProtocol
           ? `${buildMcpSessionAnchor(taskCwd, shortSid, uiMode, {
               taskStateBrief: preservedTaskBrief,
             })}\n\n${rawPrompt}`
           : modeChangeNotice
-            ? `[ZeroG Workspace: sid=${shortSid} | cwd=${toDisplayPath(taskCwd)} | mode=${uiMode}]\n${modeChangeNotice}\n---\n\n${rawPrompt}`
-            : `[ZeroG Workspace: sid=${shortSid} | mode=${uiMode}]\n---\n\n${rawPrompt}`
+            ? `[ZeroG Workspace: sid=${anchoredSid} | cwd=${toDisplayPath(taskCwd)} | mode=${uiMode}]\n${modeChangeNotice}\n---\n\n${rawPrompt}`
+            : `[ZeroG Workspace: sid=${anchoredSid} | mode=${uiMode}]\n---\n\n${rawPrompt}`
         : rawPrompt;
 
       registerSessionMeta({
@@ -5431,6 +5454,7 @@ const server = http.createServer(async (req, res) => {
         webChatUrl: newChat ? '' : String(body.webChatUrl || ''),
         requestId,
       });
+      try { mcpRelay.syncMeta({ cwd: toDisplayPath(taskCwd) }); } catch (_) {}
 
       // 精确同步本地会话上下文预算：
       // - newChat 且 preserveTaskState（如 /compact 切新窗）仅清零当前窗口预算，保留长期 goal/plan/touchedFiles；

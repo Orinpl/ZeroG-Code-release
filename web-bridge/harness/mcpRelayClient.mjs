@@ -16,7 +16,12 @@ import crypto from 'node:crypto';
 
 const SID_PROP = {
   type: 'string',
-  description: 'Optional ZeroG IDE session anchor from the [ZeroG Workspace: sid=...] message header for multi-tab alignment.',
+  description: 'Optional ZeroG IDE session anchor from the [ZeroG Workspace: sid=...] message header for multi-tab and multi-machine alignment.',
+};
+
+const HOST_PROP = {
+  type: 'string',
+  description: 'Optional target machine selector (1-based index like "1"/"2", shortId, full hostId, alias, or deviceName/hostname substring from host_list) to execute this call on a specific connected machine.',
 };
 
 // Explicit MCP ToolAnnotations (always include destructiveHint:false on read-only tools for Gemini Web compatibility)
@@ -29,16 +34,57 @@ const READ_ONLY_ANNOTATIONS = {
 
 export const MCP_INSTRUCTIONS = [
   'ZeroG Web MCP connects you directly to the user\'s local IDE workspace and Remote Harness runtime.',
-  '1. Session Alignment: If the user message starts with [ZeroG Workspace: sid=...], pass that exact `sid` in every tool call so tool cards, cwd, permissions, and task state align with the active IDE tab.',
+  '1. Session Alignment: If the user message starts with [ZeroG Workspace: sid=...], pass that exact `sid` in every tool call so tool cards, cwd, permissions, and task state align with the active IDE tab (and route automatically to that machine).',
   '2. Harness Bootstrap (Rules, Skills, Memory & Modes): Before editing code, debugging, reviewing, or running project workflows, call `get_context(kind="bootstrap", query="<topic keywords>", includeContent=true)` ONCE to load active workspace conventions, topic-matched skill docs (SKILL.md), memory notes, mode policy, and current task state in a single call.',
   '3. No Redundant Context Calls: Active workspace rules, local skills catalog, and local extended MCP servers are auto-injected once on your first MCP tool call in a new session; use `read_file` (also extracts .pdf/.xlsx/.docx/.ipynb and arbitrarily large .sqlite/.db), `read_image` (local image/PDF reader <= 15 MB with automatic local compression and `<base64_media>` sandbox passthrough), `session_search` (cross-engine Hermes/AGY/Web history recall), or `get_context(kind="skills"|"rules"|"memory", query="...", includeContent=true)` only when needed.',
   '4. Smart Patching, Diagnostics & Safety: Prefer built-in tools (`read_file`, `edit_file`, `write_file`, `undo_edit`, `delete_file`, `search_code`, `find_files`, `list_dir`) over shell commands. `edit_file` uses 4-tier fuzzy matching, guards against ambiguous multi-matches, returns exact modified line numbers + diff, and appends incremental IDE/syntax diagnostics — fix any newly introduced errors right away or revert with `undo_edit`. Before overwriting an existing file with `write_file`, read it first via `read_file`.',
   '5. Programmatic Orchestration & Workflows: When a task needs 3+ local tool calls with filtering/loops between them, use `execute_script` to collapse the pipeline into one local call. Use `update_plan` to track multi-step plans; `run_command(background=true)` + `job_output(action="wait"|"poll"|"kill")` for long builds; `mcp_list(includeSchema=true)` + `mcp_call` for local MCP servers; and `harness_learn` to persist durable memories or stage reusable SKILL.md updates.',
   '6. Live Directives: If a tool result appends a mid-turn user steering block (`### 用户中途补充指令`), circuit-breaker warning (`⚠️ 熔断提示`), or `needs_confirmation` (`actionId` -> poll `confirm_action`), prioritize and obey it immediately.',
   '7. Code Location Output Format (CRITICAL for IDE Click-to-Jump): NEVER emit Markdown hyperlinks like `[file:line](relative/path#L123)` or `[file:line](file:///...)` for local workspace files — Gemini Web rewrites relative links into `https://www.google.com/search?q=...` which breaks IDE navigation. ALWAYS cite local files and line numbers using inline backticks with the workspace-relative path (or exact forward-slash path returned by tools): `` `path/to/file.ext:123` ``, `` `path/to/file.ext:123-145` ``, or `` `path/to/file.ext` ``. ZeroG Code automatically turns backticked `path:line` tokens into clickable blue links that jump directly to the exact line in VS Code.',
+  '8. Multi-Machine Routing: When multiple computers connect to this Relay, call `host_list` to list all registered/online machines (index, shortId, alias, hostname, OS, workspace cwd, and active selection), call `host_select(target=...)` to switch the active target machine across turns (or assign a persistent machine alias), or pass `host` (index like "1"/"2", shortId, alias, or deviceName substring) on any individual tool call to target a specific machine directly.',
 ].join('\n');
 
-export const MCP_TOOL_SCHEMAS = [
+const ROUTER_MCP_TOOL_SCHEMAS = [
+  {
+    name: 'host_list',
+    description: 'List all ZeroG machines connected or registered under your Relay account (online/offline status, active target selection, stable index, shortId, alias, hostname, OS platform, and active workspace path).',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        onlineOnly: {
+          type: 'boolean',
+          description: 'When true, only return currently online machines (default: false).',
+        },
+      },
+    },
+  },
+  {
+    name: 'host_select',
+    description: 'Select/switch the active target machine for subsequent workspace tool calls across turns, assign a persistent friendly machine alias, or remove a stale offline machine record.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Target machine selector: 1-based index from host_list (e.g. "1", "2"), shortId, full hostId, alias, deviceName/hostname/cwd substring, or "default"/"auto" to reset sticky selection back to the endpoint default.',
+        },
+        alias: {
+          type: 'string',
+          description: 'Optional persistent friendly nickname to set on the matched machine (e.g. "办公室电脑", "家里台式机", "MacBook"). Pass "" to clear.',
+        },
+        removeOffline: {
+          type: 'boolean',
+          description: 'When true, remove an offline stale machine record matching target from the Relay registry (refuses if online).',
+        },
+      },
+      required: ['target'],
+    },
+  },
+];
+
+const WORKSPACE_MCP_TOOL_SCHEMAS = [
   {
     name: 'ws_info',
     description: 'Return active workspace path, OS/shell info, current permission mode policy, and a Harness summary (always-apply rules, skills/memory counts, enabled MCP servers, task state).',
@@ -419,6 +465,24 @@ export const MCP_TOOL_SCHEMAS = [
   },
 ];
 
+export const MCP_TOOL_SCHEMAS = [
+  ...ROUTER_MCP_TOOL_SCHEMAS,
+  ...WORKSPACE_MCP_TOOL_SCHEMAS.map((tool) => {
+    const schema = tool.inputSchema && typeof tool.inputSchema === 'object' ? tool.inputSchema : { type: 'object', properties: {} };
+    const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
+    return {
+      ...tool,
+      inputSchema: {
+        ...schema,
+        properties: {
+          ...props,
+          host: HOST_PROP,
+        },
+      },
+    };
+  }),
+];
+
 function normalizeUrl(raw) {
   let s = String(raw || '').trim();
   if (!s) return '';
@@ -430,7 +494,7 @@ function normalizeTransport() {
   return 'mcp';
 }
 
-export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
+export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall, getHostMeta = null }) {
   const cfgPath = path.join(dataDir, 'mcp-relay.json');
   const AGENT_OPTS = { keepAlive: true, keepAliveMsecs: 15000, maxSockets: 6, timeout: 25000 };
   let httpAgent = new http.Agent(AGENT_OPTS);
@@ -456,6 +520,7 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
       username: '',
       password: '',
       deviceName: os.hostname() || 'ZeroG Desktop',
+      alias: '',
       hostId: 'zgm_' + crypto.randomBytes(12).toString('hex'),
       hostSecret: crypto.randomBytes(24).toString('base64url'),
       mcpToken: crypto.randomBytes(24).toString('base64url'),
@@ -475,6 +540,7 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
           merged.toolTransport = normalizeTransport(merged.toolTransport);
           merged.relayUrl = normalizeUrl(merged.relayUrl);
           merged.publicMcpBaseUrl = normalizeUrl(merged.publicMcpBaseUrl);
+          merged.alias = typeof merged.alias === 'string' ? merged.alias.trim().slice(0, 60) : '';
           return merged;
         }
       }
@@ -500,6 +566,10 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
   let lastError = '';
   let connectedAt = 0;
   let lastRelayBaseUrl = '';
+  let lastShortId = '';
+  let cachedPeers = [];
+  let lastPeersFetchedAt = 0;
+  let metaSyncTimer = null;
   let lastSseActivityAt = 0;
   let sseReq = null;
   let reconnectTimer = null;
@@ -793,16 +863,35 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
     watchdogTimer.unref?.();
   }
 
+  function collectLiveHostMeta(overrides = {}) {
+    let dynamic = {};
+    if (typeof getHostMeta === 'function') {
+      try { dynamic = getHostMeta() || {}; } catch (_) {}
+    }
+    return {
+      hostname: String(overrides.hostname || dynamic.hostname || os.hostname() || '').trim().slice(0, 80),
+      platform: String(
+        overrides.platform || dynamic.platform || `${process.platform} ${process.arch} (${os.release()})`
+      ).trim().slice(0, 80),
+      arch: String(overrides.arch || dynamic.arch || process.arch || '').trim().slice(0, 32),
+      cwd: String(overrides.cwd ?? dynamic.cwd ?? '').trim().slice(0, 260),
+      bridgeVersion: String(overrides.bridgeVersion || dynamic.bridgeVersion || '').trim().slice(0, 32),
+    };
+  }
+
   async function connectInternal() {
     if (stopped || !cfg.enabled || !cfg.relayUrl) return;
     connecting = true;
     lastError = '';
     try {
+      const meta = collectLiveHostMeta();
       const regBody = {
         hostId: cfg.hostId,
         hostSecret: cfg.hostSecret,
         mcpToken: cfg.mcpToken,
         deviceName: cfg.deviceName || os.hostname() || 'ZeroG Desktop',
+        ...(cfg.alias ? { alias: cfg.alias } : {}),
+        ...meta,
         tools: MCP_TOOL_SCHEMAS,
         instructions: MCP_INSTRUCTIONS,
       };
@@ -822,16 +911,100 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
         freshSocket: true,
       });
       if (regRes?.baseUrl) lastRelayBaseUrl = normalizeUrl(regRes.baseUrl);
+      if (typeof regRes?.shortId === 'string' && regRes.shortId.trim()) {
+        lastShortId = regRes.shortId.trim();
+      }
+      if (Array.isArray(regRes?.peers)) {
+        cachedPeers = regRes.peers;
+        lastPeersFetchedAt = Date.now();
+      }
+      let cfgDirty = false;
       if (regRes?.hostId && regRes.hostId !== cfg.hostId) {
         cfg.hostId = regRes.hostId;
-        saveConfig();
+        cfgDirty = true;
       }
+      if (!cfg.alias && typeof regRes?.alias === 'string' && regRes.alias.trim()) {
+        cfg.alias = regRes.alias.trim().slice(0, 60);
+        cfgDirty = true;
+      }
+      if (cfgDirty) saveConfig();
       openEventStream(cfg.relayUrl);
     } catch (err) {
       connected = false;
       connecting = false;
       scheduleReconnect(err?.message || String(err));
     }
+  }
+
+  async function syncMetaNow(overrides = {}) {
+    if (!cfg.enabled || !cfg.relayUrl || !connected) return null;
+    try {
+      const meta = collectLiveHostMeta(overrides);
+      const res = await requestJson(cfg.relayUrl, '/api/mcp/host/meta', {
+        method: 'POST',
+        token: cfg.hostSecret,
+        timeoutMs: 6000,
+        body: {
+          hostId: cfg.hostId,
+          deviceName: cfg.deviceName || os.hostname() || 'ZeroG Desktop',
+          alias: cfg.alias || '',
+          ...meta,
+        },
+      });
+      if (Array.isArray(res?.peers)) {
+        cachedPeers = res.peers;
+        lastPeersFetchedAt = Date.now();
+      }
+      return res;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function syncMeta(overrides = {}) {
+    if (!cfg.enabled || !cfg.relayUrl || !connected) return;
+    if (metaSyncTimer) clearTimeout(metaSyncTimer);
+    metaSyncTimer = setTimeout(() => {
+      metaSyncTimer = null;
+      syncMetaNow(overrides).catch(() => {});
+    }, 250);
+    metaSyncTimer.unref?.();
+  }
+
+  async function fetchPeers({ force = false } = {}) {
+    if (!cfg.enabled || !cfg.relayUrl || !connected) return cachedPeers;
+    if (!force && Date.now() - lastPeersFetchedAt < 8000 && cachedPeers.length) {
+      return cachedPeers;
+    }
+    try {
+      const res = await requestJson(
+        cfg.relayUrl,
+        `/api/mcp/host/peers?hostId=${encodeURIComponent(cfg.hostId)}`,
+        {
+          method: 'GET',
+          token: cfg.hostSecret,
+          timeoutMs: 6000,
+        }
+      );
+      if (typeof res?.shortId === 'string' && res.shortId.trim()) {
+        lastShortId = res.shortId.trim();
+      }
+      if (typeof res?.alias === 'string' && res.alias !== cfg.alias) {
+        cfg.alias = res.alias.trim().slice(0, 60);
+        saveConfig();
+      }
+      if (Array.isArray(res?.peers)) {
+        cachedPeers = res.peers;
+        lastPeersFetchedAt = Date.now();
+      }
+    } catch (_) {}
+    return cachedPeers;
+  }
+
+  function getShortHostId() {
+    if (lastShortId) return lastShortId;
+    const raw = String(cfg.hostId || '').replace(/^zgm_/, '');
+    return raw.slice(0, 6);
   }
 
   function getEffectiveBaseUrl() {
@@ -850,6 +1023,18 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
     return `${u}?token=${encodeURIComponent(cfg.mcpToken)}`;
   }
 
+  function getEffectiveRouterMcpUrl() {
+    const base = getEffectiveBaseUrl();
+    if (!base) return '';
+    return `${base}/mcp/router`;
+  }
+
+  function getEffectiveRouterMcpTokenUrl() {
+    const u = getEffectiveRouterMcpUrl();
+    if (!u || !cfg.mcpToken) return '';
+    return `${u}?token=${encodeURIComponent(cfg.mcpToken)}`;
+  }
+
   function start() {
     stopped = false;
     if (cfg.enabled && cfg.relayUrl) {
@@ -861,12 +1046,17 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
     stopped = true;
     connected = false;
     connecting = false;
+    if (metaSyncTimer) {
+      clearTimeout(metaSyncTimer);
+      metaSyncTimer = null;
+    }
     clearTimers();
     closeSse();
   }
 
   async function updateConfig(patch = {}) {
     let needReconnect = false;
+    let needMetaPush = false;
     if (typeof patch.enabled === 'boolean' && patch.enabled !== cfg.enabled) {
       cfg.enabled = patch.enabled;
       needReconnect = true;
@@ -910,7 +1100,18 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
       }
     }
     if (typeof patch.deviceName === 'string' && patch.deviceName.trim()) {
-      cfg.deviceName = patch.deviceName.trim().slice(0, 80);
+      const nextDev = patch.deviceName.trim().slice(0, 80);
+      if (nextDev !== cfg.deviceName) {
+        cfg.deviceName = nextDev;
+        needMetaPush = true;
+      }
+    }
+    if (typeof patch.alias === 'string') {
+      const nextAlias = patch.alias.trim().slice(0, 60);
+      if (nextAlias !== (cfg.alias || '')) {
+        cfg.alias = nextAlias;
+        needMetaPush = true;
+      }
     }
 
     saveConfig();
@@ -927,6 +1128,8 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
       clearTimers();
       closeSse();
       await connectInternal();
+    } else if (needMetaPush && connected) {
+      await syncMetaNow();
     }
     return getStatus();
   }
@@ -960,6 +1163,7 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
       latencyMs: Date.now() - t0,
       version: health?.version || '',
       mcpEnabled: Boolean(health?.mcpEnabled),
+      mcpHostsCount: Number(health?.mcpHostsCount || 0),
       mcpOnlineHostsCount: Number(health?.mcpOnlineHostsCount || 0),
       mcpPublicUrl: health?.mcpPublicUrl || '',
     };
@@ -976,12 +1180,17 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
       authMode: cfg.authMode,
       username: cfg.username,
       deviceName: cfg.deviceName,
+      alias: cfg.alias || '',
       hasAccessKey: Boolean(cfg.accessKey),
       hasPassword: Boolean(cfg.password),
       hostId: cfg.hostId,
+      shortId: getShortHostId(),
       mcpToken: cfg.mcpToken,
       mcpUrl: getEffectiveMcpUrl(),
       mcpTokenUrl: getEffectiveMcpTokenUrl(),
+      routerMcpUrl: getEffectiveRouterMcpUrl(),
+      routerMcpTokenUrl: getEffectiveRouterMcpTokenUrl(),
+      peers: cachedPeers,
       connectedAt,
       lastError,
       activeCalls,
@@ -996,6 +1205,9 @@ export function createMcpRelayClient({ dataDir, log = () => {}, onToolCall }) {
     updateConfig,
     rotateToken,
     testRelay,
+    syncMeta,
+    fetchPeers,
+    getShortHostId,
     getStatus,
     isOnline: () => Boolean(cfg.enabled && connected),
     getToolTransport: () => cfg.toolTransport,

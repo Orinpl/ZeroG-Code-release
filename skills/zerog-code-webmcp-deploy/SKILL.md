@@ -274,9 +274,12 @@ Guide the user through these 4 quick steps:
    - Open a ZeroG Code tab, switch to a `🌐 Web` model (`/web`), and ask it to inspect a file in your workspace.
    - Expected: Chrome opens/reuses a dedicated unfocused background window, switches to **任务 (Tasks)** mode first before selecting the model, executes native MCP tools inside a single turn, streams tool cards cleanly to VS Code, and renders clickable code-location jump links (`file.ext:line`).
 
-### Multi-PC & Safety Guarantees
+### Multi-PC Routing & Safety Guarantees
 
-- **Multiple Computers on One VPS**: Every PC generates its own `hostId` and `mcpToken` in `~/.gemini/web-bridge/mcp-relay.json`. Connect each PC to the same VPS Relay and add each PC's `https://<your-domain>/mcp/<hostId>` as a separate Custom App in Gemini (e.g., `Home-PC`, `Work-PC`).
+- **Unified Single-App Multi-Machine Routing (`Relay v1.4.0+`)**: Connect multiple computers to the same VPS Relay under the same Access Key or `users.json` account. You only need **ONE** Custom App bound in Gemini (`https://<your-domain>/mcp/<hostId>` or `https://<your-domain>/mcp/router`):
+  - **`host_list`**: Lists all registered & online computers (`#1`, `#2`, `shortId`, persistent `alias`, `hostname`, OS, active workspace `cwd`, and current active target).
+  - **`host_select(target="...", alias="...")`**: Switches the active target machine persistently across stateless Gemini Web turns (supports index `"1"`/`"2"`, `shortId`, `alias`, `deviceName`, or `"default"` to reset), and can assign friendly aliases (e.g., `"办公室电脑"`, `"家里台式机"`) or clean up stale offline entries (`removeOffline: true`).
+  - **Per-call `host` parameter & IDE `sid@shortId` pinning**: Every workspace tool accepts an optional `host` argument for single-call cross-machine queries, while VS Code `/web` tabs automatically embed `sid@<shortId>` so IDE sessions always pin to the computer that sent the prompt.
 - **Zero VPS Transcript Storage**: Tool outputs and chat content pass strictly in memory; only hashed host secrets & AES-256-GCM encrypted tokens are persisted in `/opt/zerog-remote-relay/mcp-hosts.json` (`0600`).
 - **Automatic Local Safety Backups**: `edit_file` / `write_file` automatically create pre-write snapshots in `~/.gemini/web-bridge/.safety/snapshots/`; `delete_file` soft-deletes into `.safety/trash/`; every tool call is logged to `.safety/audit/YYYY-MM-DD.jsonl` (auto-pruned at 500 MB).
 - **Instant Revocation**: Click **重置 MCP Token** in `/webmcp` (or `POST http://127.0.0.1:18765/web-mcp/rotate-token`) to immediately invalidate any existing Gemini binding.

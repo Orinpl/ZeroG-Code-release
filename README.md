@@ -12,22 +12,26 @@
 
 ---
 
-## 最新版本（`v0.7.41`）
+## 最新版本（`v0.7.42`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.41.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.41` |
+| `dist/zerog-code-0.7.42.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.42` |
 | `dist/zerog-code-chrome-extension-2.8.4.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.8.4` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
-| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 网关（`server.mjs`、`mcpGateway.mjs` 动态 Harness 指令、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.3.0` |
-| `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 23 工具原生 MCP 编排/补丁/文档解析/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.4` |
-| `skills/zerog-code-deploy/` | 全栈部署、`-UpdateOnly` 升级与 `-ConfigureHermes` 调优 Skill（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.41` |
-| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与校验 Skill（VPS Relay v1.3.0 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.41` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.41` |
+| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 多机路由网关（`server.mjs`、`mcpGateway.mjs` 多机 `host_list`/`host_select` 路由、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.4.0` |
+| `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 25 工具原生 MCP 多机路由/编排/补丁/文档解析/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.4` |
+| `skills/zerog-code-deploy/` | 全栈部署、`-UpdateOnly` 升级与 `-ConfigureHermes` 调优 Skill（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.42` |
+| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与多机路由校验 Skill（VPS Relay v1.4.0 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.42` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.42` |
 
 ---
 
 ## 核心特性
+
+- **Native Web MCP 多机路由网关（Relay `v1.4.0`）与插件内置一键自动更新（`/update` · `v0.7.42`）**：
+  - **单应用多机发现、跨轮次持久选机与单次定向执行**：无需在 Gemini 中重复绑定多个应用，新增 `host_list`（稳定序号 `#1`/`#2`、`shortId`、持久化别名、主机名、系统与实时工作区 `cwd`）与 `host_select`（跨 Gemini 无状态轮次保持选中态、支持别名设置与离线清理），并为全部 23 个工作区工具注入单次 `host` 覆盖参数，配合 VS Code `/web` 会话 `sid@shortId` 自动回流锚定、目标离线防误跳保护及 `/mcp/router` 统一路由入口。
+  - **插件内置一键获取 GitHub Release 更新并全栈热部署**：新增聊天顶栏一键更新按钮（发现新版本自动亮起绿点角标）、状态栏新版本胶囊、`/update` 斜杠命令与同步菜单卡片；支持 GitHub Raw + REST API 双通道防污染探测、增量 Git / 纯 HTTPS Tarball 拉取、SHA-256 签名强校验、纯 Node 无感热更新 Web Bridge / Harness / Skills 以及免 PATH 双编辑器（VS Code + Cursor）同步安装。
 
 - **23 工具原生 Web MCP Remote Harness、首次调用自动冷启动与隧道断线自愈（`v0.7.41`）**：
   - **4 级模糊补丁与写后实时 LSP 诊断**：`edit_file`（`patchEngine.mjs`）升级 4 级模糊对齐、防多处误命中与精确行号返回，并在写入后自动汇总语法检查与 VS Code 语言服务实时诊断（`vscode_get_diagnostics`）。
