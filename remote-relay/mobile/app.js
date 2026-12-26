@@ -11,27 +11,48 @@
   // ─── DOM Elements ───
   const pairView = document.getElementById('pairView');
   const pairAutoStatus = document.getElementById('pairAutoStatus');
-  const tabAccountBtn = document.getElementById('tabAccountBtn');
-  const tabPairBtn = document.getElementById('tabPairBtn');
   const accountLoginPane = document.getElementById('accountLoginPane');
-  const pairCodePane = document.getElementById('pairCodePane');
+  const keyLoginPane = document.getElementById('keyLoginPane');
+  const openLoginPane = document.getElementById('openLoginPane');
   const accountLoginForm = document.getElementById('accountLoginForm');
   const accountUserInput = document.getElementById('accountUserInput');
   const accountPassInput = document.getElementById('accountPassInput');
   const accountDeviceLabelInput = document.getElementById('accountDeviceLabelInput');
   const accountSubmitBtn = document.getElementById('accountSubmitBtn');
-  const pairCodeForm = document.getElementById('pairCodeForm');
-  const pairCodeInput = document.getElementById('pairCodeInput');
-  const deviceLabelInput = document.getElementById('deviceLabelInput');
-  const pairSubmitBtn = document.getElementById('pairSubmitBtn');
-  const pairLinkForm = document.getElementById('pairLinkForm');
-  const pairLinkInput = document.getElementById('pairLinkInput');
+  const keyLoginForm = document.getElementById('keyLoginForm');
+  const accessKeyInput = document.getElementById('accessKeyInput');
+  const keyDeviceLabelInput = document.getElementById('keyDeviceLabelInput');
+  const keySubmitBtn = document.getElementById('keySubmitBtn');
+  const openDeviceLabelInput = document.getElementById('openDeviceLabelInput');
+  const openEnterBtn = document.getElementById('openEnterBtn');
+  const authModeSwitchWrap = document.getElementById('authModeSwitchWrap');
+  const authModeSwitchBtn = document.getElementById('authModeSwitchBtn');
   const pairError = document.getElementById('pairError');
   const nativeServerBar = document.getElementById('nativeServerBar');
   const nativeServerBtn = document.getElementById('nativeServerBtn');
   const nativeBridge = window.ZeroGNative || null;
 
+  // All Devices Hub (Antigravity Remote App style)
+  const devicesHubView = document.getElementById('devicesHubView');
+  const hubSubTitle = document.getElementById('hubSubTitle');
+  const hubRefreshBtn = document.getElementById('hubRefreshBtn');
+  const hubLogoutBtn = document.getElementById('hubLogoutBtn');
+  const hubStatsRow = document.getElementById('hubStatsRow');
+  const hubFilterBar = document.getElementById('hubFilterBar');
+  const hubDevicesList = document.getElementById('hubDevicesList');
+  const hubEmptyState = document.getElementById('hubEmptyState');
+  const hubEmptySub = document.getElementById('hubEmptySub');
+
   const appView = document.getElementById('appView');
+  const backToHubBtn = document.getElementById('backToHubBtn');
+  const hubOtherAlertBadge = document.getElementById('hubOtherAlertBadge');
+  const deviceSwitcherPill = document.getElementById('deviceSwitcherPill');
+  const instanceDot = document.getElementById('instanceDot');
+  const instanceName = document.getElementById('instanceName');
+  const instanceTypeBadge = document.getElementById('instanceTypeBadge');
+  const deviceCountBadge = document.getElementById('deviceCountBadge');
+  const workspacePillBtn = document.getElementById('workspacePillBtn');
+  const workspacePillLabel = document.getElementById('workspacePillLabel');
   const tabSwitcherBtn = document.getElementById('tabSwitcherBtn');
   const connDot = document.getElementById('connDot');
   const headerTitle = document.getElementById('headerTitle');
@@ -106,9 +127,16 @@
   const imgLightboxCaption = document.getElementById('imgLightboxCaption');
 
   // ─── State ───
-  let session = null; // { roomId, clientId, clientToken, deviceName, workspaceName, readOnly, authSource }
-  let account = null; // { username, accountToken, label, preferredRoomId }
+  let session = null; // { roomId, clientId, clientToken, deviceName, workspaceName, hostType, readOnly, authSource }
+  let account = null; // { username, accountToken, mode, label, preferredRoomId }
   let accountRooms = [];
+  let serverAuthCaps = { authRequired: true, supportsUsers: true, supportsKey: false };
+  let activeLoginMode = 'user'; // 'user' | 'key' | 'open'
+  let currentView = 'login'; // 'login' | 'hub' | 'chat'
+  let hubFilter = 'all'; // 'all' | 'online' | 'cli' | 'vscode'
+  let pendingTargetTabId = '';
+  let roomsHubSse = null;
+  let roomsHubReconnectTimer = null;
   let waitingForAccountHost = false;
   let accountPollTimer = null;
   let eventSource = null;
@@ -146,6 +174,23 @@
   let webConvState = { loading: false, error: '', conversations: [], currentWebChatUrl: '', pendingCliCount: 0 };
   let usageState = { loading: false, quota: null, webUsage: null, tokenMeter: null, contextUsage: null, webContextBudget: null, sessionStats: null };
   let storageState = { expanded: false, loading: false, busyAction: '', data: null, error: '', cleanPreview: null };
+  let workspaceState = {
+    mode: 'list', // 'list' | 'browse'
+    loading: false,
+    busy: false,
+    error: '',
+    currentCwd: '',
+    workspaceName: '',
+    canSwitch: true,
+    workspaces: [],
+    browseDir: '',
+    browseParent: '',
+    quickRoots: [],
+    directories: [],
+    dirLoading: false,
+    dirError: '',
+    dirReqSeq: 0,
+  };
   let tokenPanelState = {
     loading: false,
     data: null,
@@ -651,12 +696,16 @@
     return out.join('');
   }
 
-  function setLoginTab(mode) {
-    const isAcct = mode === 'account';
-    tabAccountBtn?.classList.toggle('active', isAcct);
-    tabPairBtn?.classList.toggle('active', !isAcct);
-    accountLoginPane?.classList.toggle('hidden', !isAcct);
-    pairCodePane?.classList.toggle('hidden', isAcct);
+  function setLoginMode(mode) {
+    activeLoginMode = mode;
+    accountLoginPane?.classList.toggle('hidden', mode !== 'user');
+    keyLoginPane?.classList.toggle('hidden', mode !== 'key');
+    openLoginPane?.classList.toggle('hidden', mode !== 'open');
+    if (authModeSwitchWrap && authModeSwitchBtn) {
+      const canSwitch = serverAuthCaps.supportsUsers && serverAuthCaps.supportsKey;
+      authModeSwitchWrap.classList.toggle('hidden', !canSwitch);
+      authModeSwitchBtn.textContent = mode === 'user' ? '改用 Access Key 登录' : '返回账号密码登录';
+    }
     showPairError('');
   }
 
@@ -748,6 +797,239 @@
     webConvState = { loading: false, error: '', conversations: [], currentWebChatUrl: '', pendingCliCount: 0 };
   }
 
+  function disconnectRoomsHubSse() {
+    if (roomsHubReconnectTimer) {
+      clearTimeout(roomsHubReconnectTimer);
+      roomsHubReconnectTimer = null;
+    }
+    if (roomsHubSse) {
+      try { roomsHubSse.close(); } catch (_) {}
+      roomsHubSse = null;
+    }
+  }
+
+  function connectRoomsHubSse() {
+    disconnectRoomsHubSse();
+    if (!account?.accountToken) return;
+    const qs = new URLSearchParams({ token: account.accountToken });
+    const es = new EventSource(`/api/client/rooms-events?${qs.toString()}`);
+    roomsHubSse = es;
+
+    es.addEventListener('rooms', (ev) => {
+      try {
+        const d = JSON.parse(ev.data || '{}');
+        if (Array.isArray(d.rooms)) {
+          accountRooms = d.rooms;
+          renderDevicesHub();
+          updateInstanceBar();
+          if (activeSheet === 'devices') renderDeviceSwitcherSheet();
+          if (activeSheet === 'conn') renderConnSheet(true);
+        }
+      } catch (_) {}
+    });
+
+    es.onerror = () => {
+      try { es.close(); } catch (_) {}
+      if (roomsHubSse === es) roomsHubSse = null;
+      if (account?.accountToken) {
+        roomsHubReconnectTimer = setTimeout(() => {
+          roomsHubReconnectTimer = null;
+          connectRoomsHubSse();
+        }, 3500);
+      }
+    };
+  }
+
+  async function refreshAccountRooms(silent = true) {
+    if (!account?.accountToken) return [];
+    try {
+      const res = await apiGet('/api/client/account-rooms', account.accountToken);
+      if (Array.isArray(res.rooms)) {
+        accountRooms = res.rooms;
+        renderDevicesHub();
+        updateInstanceBar();
+        if (activeSheet === 'devices') renderDeviceSwitcherSheet();
+      }
+      return accountRooms;
+    } catch (err) {
+      if (err.status === 401) {
+        leaveApp(err.message || '登录已失效，请重新登录。', true);
+      } else if (!silent) {
+        showToast(`刷新设备列表失败：${err.message}`);
+      }
+      return accountRooms;
+    }
+  }
+
+  function showDevicesHub() {
+    currentView = 'hub';
+    closeSheet();
+    closeFindBar();
+    pairView.classList.add('hidden');
+    appView.classList.add('hidden');
+    devicesHubView.classList.remove('hidden');
+    renderDevicesHub();
+    refreshAccountRooms(true);
+    if (!roomsHubSse && account?.accountToken) {
+      connectRoomsHubSse();
+    }
+  }
+
+  function renderDevicesHub() {
+    if (!devicesHubView) return;
+    const list = Array.isArray(accountRooms) ? accountRooms : [];
+    const onlineCount = list.filter((r) => r.hostOnline).length;
+    const runningCount = list.reduce((acc, r) => acc + Number(r.streamingCount || 0), 0);
+    const alertCount = list.reduce((acc, r) => acc + Number(r.pendingActionCount || 0), 0);
+
+    if (hubSubTitle) {
+      hubSubTitle.textContent = account
+        ? `${account.username} · ${onlineCount}/${list.length} 台在线`
+        : 'ZeroG Remote';
+    }
+
+    if (hubStatsRow) {
+      hubStatsRow.innerHTML = `
+        <div class="hub-stat-card">
+          <div class="hub-stat-val green">${onlineCount}</div>
+          <div class="hub-stat-label">在线设备</div>
+        </div>
+        <div class="hub-stat-card">
+          <div class="hub-stat-val accent">${runningCount}</div>
+          <div class="hub-stat-label">运行中任务</div>
+        </div>
+        <div class="hub-stat-card">
+          <div class="hub-stat-val ${alertCount > 0 ? 'red' : ''}">${alertCount}</div>
+          <div class="hub-stat-label">待审批请求</div>
+        </div>
+      `;
+    }
+
+    const filtered = list.filter((r) => {
+      if (hubFilter === 'online') return Boolean(r.hostOnline);
+      if (hubFilter === 'cli') return (r.hostType || 'vscode') === 'cli';
+      if (hubFilter === 'vscode') return (r.hostType || 'vscode') !== 'cli';
+      return true;
+    });
+
+    if (!filtered.length) {
+      hubDevicesList.innerHTML = '';
+      hubEmptyState.classList.remove('hidden');
+      if (hubEmptySub) {
+        hubEmptySub.textContent = list.length
+          ? '当前筛选条件下没有匹配的设备，可切回「全部设备」查看。'
+          : '在电脑端 VS Code 插件或独立终端运行 zerog --remote 后，设备将自动实时出现在此处。';
+      }
+      return;
+    }
+
+    hubEmptyState.classList.add('hidden');
+    hubDevicesList.innerHTML = filtered
+      .map((r) => {
+        const isCur = Boolean(session && session.roomId === r.roomId);
+        const isCli = r.hostType === 'cli';
+        const hostBadge = isCli
+          ? '<span class="device-badge cli">⚡ CLI</span>'
+          : '<span class="device-badge vscode">💻 VS Code</span>';
+        const previews = Array.isArray(r.tabsPreview) ? r.tabsPreview.slice(0, 3) : [];
+        const previewHtml = previews.length
+          ? `<div class="device-tabs-preview">${previews
+              .map(
+                (t) => `
+              <button type="button" class="preview-tab-row" data-open-device="${escHtml(r.roomId)}" data-open-tab="${escHtml(t.tabId || '')}">
+                <span>${t.isStreaming ? '🔵' : (t.pendingActionCount > 0 ? '🔴' : '💬')}</span>
+                <span class="preview-tab-title">${escHtml(t.title || 'New Conversation')}</span>
+                <span class="preview-tab-meta">${escHtml(t.modelLabel || t.cliBackend || '')}</span>
+              </button>`
+              )
+              .join('')}</div>`
+          : '';
+        return `
+          <div class="device-card ${isCur ? 'current' : ''} ${r.hostOnline ? '' : 'offline'}" data-open-device="${escHtml(r.roomId)}">
+            <div class="device-card-head">
+              <span class="device-dot ${r.hostOnline ? 'online' : 'offline'}"></span>
+              <span class="device-name">${escHtml(r.deviceName || r.roomId)}</span>
+              ${hostBadge}
+              ${isCur ? '<span class="device-badge cur">当前</span>' : ''}
+            </div>
+            <div class="device-sub">${escHtml(r.workspaceName || r.cwd || r.roomId)}${r.readOnly ? ' · 仅查看' : ''}</div>
+            <div class="device-metrics">
+              <span class="metric-chip">${r.hostOnline ? '在线' : '离线'}</span>
+              <span class="metric-chip">${Number(r.tabsCount || 0)} 个对话</span>
+              ${r.streamingCount > 0 ? `<span class="metric-chip live">● ${r.streamingCount} 运行中</span>` : ''}
+              ${r.pendingActionCount > 0 ? `<span class="metric-chip warn">! ${r.pendingActionCount} 待审批</span>` : ''}
+            </div>
+            ${previewHtml}
+          </div>`;
+      })
+      .join('');
+  }
+
+  function updateInstanceBar() {
+    if (!instanceName) return;
+    const list = Array.isArray(accountRooms) ? accountRooms : [];
+    const onlineCount = list.filter((r) => r.hostOnline).length;
+    const curRoom = session ? list.find((r) => r.roomId === session.roomId) : null;
+    const isCli = (curRoom?.hostType || session?.hostType) === 'cli';
+
+    instanceDot.className = 'conn-dot ' + (sseConnected && hostOnline ? 'online' : (sseConnected ? 'warn' : 'offline'));
+    instanceName.textContent = session?.deviceName || (waitingForAccountHost ? '等待设备上线…' : '选择设备');
+    if (instanceTypeBadge) {
+      instanceTypeBadge.textContent = isCli ? 'CLI' : 'VS Code';
+    }
+    if (deviceCountBadge) {
+      deviceCountBadge.textContent = `${onlineCount} 台在线`;
+    }
+    if (workspacePillLabel) {
+      const wsLabel = curRoom?.workspaceName || session?.workspaceName || '工作区';
+      workspacePillLabel.textContent = wsLabel;
+    }
+    if (hubOtherAlertBadge) {
+      const otherAlerts = list
+        .filter((r) => !session || r.roomId !== session.roomId)
+        .reduce((acc, r) => acc + Number(r.pendingActionCount || 0), 0);
+      if (otherAlerts > 0) {
+        hubOtherAlertBadge.textContent = String(otherAlerts);
+        hubOtherAlertBadge.classList.remove('hidden');
+      } else {
+        hubOtherAlertBadge.classList.add('hidden');
+      }
+    }
+  }
+
+  function renderDeviceSwitcherSheet() {
+    openSheet('devices', '切换 ZeroG 设备');
+    const list = Array.isArray(accountRooms) ? accountRooms : [];
+    const rows = list.length
+      ? list
+          .map((r) => {
+            const isCur = session && session.roomId === r.roomId;
+            const hostTag = r.hostType === 'cli' ? '⚡ CLI' : '💻 VS Code';
+            const badges = [
+              `${Number(r.tabsCount || 0)} 标签`,
+              r.streamingCount > 0 ? `${r.streamingCount} 运行中` : '',
+              r.pendingActionCount > 0 ? `!${r.pendingActionCount} 待审批` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            return `
+              <button type="button" class="list-item ${isCur ? 'active' : ''}" data-attach-room="${escHtml(r.roomId)}">
+                <div class="list-main">
+                  <div class="list-title">${r.hostOnline ? '🟢 ' : '⚪ '}${escHtml(r.deviceName || r.roomId)} <span class="device-badge ${r.hostType === 'cli' ? 'cli' : 'vscode'}" style="margin-left:4px">${hostTag}</span></div>
+                  <div class="list-sub">${escHtml(r.workspaceName || r.roomId)} · ${escHtml(badges)}</div>
+                </div>
+                ${isCur ? '<span style="color:var(--accent);font-weight:600">当前</span>' : ''}
+              </button>`;
+          })
+          .join('')
+      : '<div style="font-size:12.5px;color:var(--muted);padding:10px 4px">暂无在线设备</div>';
+
+    sheetBody.innerHTML = `
+      ${rows}
+      <button type="button" class="secondary-btn" style="margin-top:8px;width:100%" data-go-hub>⊞ 打开所有设备总览大厅 (All Devices)</button>
+    `;
+  }
+
   async function performAccountLogin(username, password, label) {
     showPairError('');
     if (accountSubmitBtn) accountSubmitBtn.disabled = true;
@@ -756,11 +1038,14 @@
       saveAccount({
         username: res.username,
         accountToken: res.accountToken,
+        mode: res.mode || 'user',
         label: label || '',
         preferredRoomId: '',
       });
       accountRooms = Array.isArray(res.rooms) ? res.rooms : [];
-      return await attachAccountRoom('', false);
+      connectRoomsHubSse();
+      showDevicesHub();
+      return true;
     } catch (err) {
       showPairError(err.message || '账号登录失败');
       return false;
@@ -769,10 +1054,40 @@
     }
   }
 
-  async function attachAccountRoom(targetRoomId = '', silent = false) {
+  async function performKeyOrOpenLogin(accessKey, label) {
+    showPairError('');
+    if (keySubmitBtn) keySubmitBtn.disabled = true;
+    if (openEnterBtn) openEnterBtn.disabled = true;
+    try {
+      const res = await apiPost('/api/client/key-login', {
+        accessKey: accessKey || undefined,
+        label: label || undefined,
+      });
+      saveAccount({
+        username: res.username || 'ZeroG User',
+        accountToken: res.accountToken,
+        mode: res.mode || 'key',
+        label: label || '',
+        preferredRoomId: '',
+      });
+      accountRooms = Array.isArray(res.rooms) ? res.rooms : [];
+      connectRoomsHubSse();
+      showDevicesHub();
+      return true;
+    } catch (err) {
+      showPairError(err.message || '登录失败');
+      return false;
+    } finally {
+      if (keySubmitBtn) keySubmitBtn.disabled = false;
+      if (openEnterBtn) openEnterBtn.disabled = false;
+    }
+  }
+
+  async function attachAccountRoom(targetRoomId = '', silent = false, targetTabId = '') {
     if (!account) return false;
     const prevRoomId = session?.roomId || '';
     const sameRoom = Boolean(targetRoomId && targetRoomId === prevRoomId);
+    if (targetTabId) pendingTargetTabId = targetTabId;
     try {
       const res = await apiPost(
         '/api/client/attach-room',
@@ -791,15 +1106,11 @@
         disconnectSse();
         saveSession(null);
         clearRoomWorkspaceState();
-        pairView.classList.add('hidden');
-        appView.classList.remove('hidden');
-        updateConnectionUI();
-        renderCurrentTab();
-        scheduleAccountPoll(3000);
+        showDevicesHub();
+        scheduleAccountPoll(3500);
         return true;
       }
 
-      // P1-6: Clear stale desktop state when switching to a different PC room
       if (prevRoomId && res.roomId !== prevRoomId) {
         clearRoomWorkspaceState();
       }
@@ -815,16 +1126,18 @@
         clientToken: res.clientToken,
         deviceName: res.deviceName || 'ZeroG Desktop',
         workspaceName: res.workspaceName || '',
+        hostType: res.hostType || 'vscode',
         readOnly: Boolean(res.readOnly),
         authSource: 'account',
       });
+      historyAllWorkspaces = (res.hostType || 'vscode') === 'cli';
       hostOnline = Boolean(res.hostOnline);
       enterApp();
       return true;
     } catch (err) {
       if (err.status === 401) {
         saveAccount(null);
-        leaveApp(err.message || '账号登录已失效，请重新输入账号密码登录。', true);
+        leaveApp(err.message || '账号登录已失效，请重新登录。', true);
         return false;
       }
       if (!silent) {
@@ -833,8 +1146,6 @@
         waitingForAccountHost = true;
         sseConnected = false;
         hostOnline = false;
-        pairView.classList.add('hidden');
-        appView.classList.remove('hidden');
         updateConnectionUI();
         scheduleAccountPoll(3500);
       }
@@ -852,49 +1163,20 @@
     attachAccountRoom(account.preferredRoomId || '', true);
   }
 
-  async function performAuth(payload, silent = false) {
-    showPairError('');
-    if (!silent) pairSubmitBtn.disabled = true;
-    try {
-      const label = (deviceLabelInput.value || '').trim();
-      const res = await apiPost('/api/client/auth', { ...payload, label: label || undefined });
-      // P0-3: Explicit QR/pairCode pairing clears old account so reconnect never hijacks back to old room
-      if (payload.pairToken || payload.pairCode) {
-        saveAccount(null);
-        accountRooms = [];
-      }
-      waitingForAccountHost = false;
-      stopAccountPoll();
-      clearRoomWorkspaceState();
-      saveSession({
-        roomId: res.roomId,
-        clientId: res.clientId,
-        clientToken: res.clientToken,
-        deviceName: res.deviceName || 'ZeroG Desktop',
-        workspaceName: res.workspaceName || '',
-        readOnly: Boolean(res.readOnly),
-        authSource: 'pair',
-      });
-      hostOnline = Boolean(res.hostOnline);
-      enterApp();
-      return true;
-    } catch (err) {
-      if (!silent) showPairError(err.message || '连接失败');
-      return false;
-    } finally {
-      pairSubmitBtn.disabled = false;
-    }
-  }
-
   function enterApp() {
+    currentView = 'chat';
     pairView.classList.add('hidden');
+    devicesHubView.classList.add('hidden');
     appView.classList.remove('hidden');
     updateConnectionUI();
+    updateInstanceBar();
     connectSse();
   }
 
   function leaveApp(reasonText = '', clearAccountToo = true) {
+    currentView = 'login';
     disconnectSse();
+    disconnectRoomsHubSse();
     stopAccountPoll();
     waitingForAccountHost = false;
     saveSession(null);
@@ -906,6 +1188,7 @@
     closeSheet();
     closeFindBar();
     appView.classList.add('hidden');
+    devicesHubView.classList.add('hidden');
     pairView.classList.remove('hidden');
     pairAutoStatus.classList.add('hidden');
     if (reasonText) showPairError(reasonText);
@@ -953,6 +1236,7 @@
       hostOnline = Boolean(d.online);
       if (typeof d.readOnly === 'boolean') session.readOnly = d.readOnly;
       if (d.deviceName) session.deviceName = d.deviceName;
+      if (typeof d.workspaceName === 'string' && d.workspaceName) session.workspaceName = d.workspaceName;
       updateConnectionUI();
     });
 
@@ -1061,10 +1345,14 @@
         if (!nextIds.has(tid)) tabDataMap.delete(tid);
       }
     }
-    if (!selectedTabId || !tabDataMap.has(selectedTabId)) {
+    if (pendingTargetTabId && tabDataMap.has(pendingTargetTabId)) {
+      selectedTabId = pendingTargetTabId;
+      pendingTargetTabId = '';
+    } else if (!selectedTabId || !tabDataMap.has(selectedTabId)) {
       selectedTabId = snap.activeTabId || (tabs[0] && tabs[0].tabId) || '';
     }
     updateConnectionUI();
+    updateInstanceBar();
     renderCurrentTab();
     if (activeSheet === 'tabs') renderTabsSheet();
     if (activeSheet === 'model') renderModelSheet();
@@ -1413,6 +1701,68 @@
         break;
       }
 
+      case 'workspacesData': {
+        workspaceState.loading = false;
+        workspaceState.busy = false;
+        workspaceState.error = ev.ok === false ? (ev.error || '加载工作区失败') : '';
+        if (ev.currentCwd) workspaceState.currentCwd = ev.currentCwd;
+        if (ev.workspaceName) {
+          workspaceState.workspaceName = ev.workspaceName;
+          if (session) {
+            session.workspaceName = ev.workspaceName;
+            saveSession(session);
+          }
+          updateInstanceBar();
+        }
+        if (typeof ev.canSwitch === 'boolean') workspaceState.canSwitch = ev.canSwitch;
+        if (Array.isArray(ev.workspaces)) workspaceState.workspaces = ev.workspaces;
+        if (activeSheet === 'workspace') renderWorkspaceSheet();
+        break;
+      }
+
+      case 'workspaceResult': {
+        workspaceState.busy = false;
+        if (ev.ok) {
+          if (ev.workspaceName && session) {
+            session.workspaceName = ev.workspaceName;
+            saveSession(session);
+            updateInstanceBar();
+          }
+          showToast(`已切换工作区：${ev.workspaceName || ev.currentCwd || ''}`, 2800);
+          if (activeSheet === 'workspace') closeSheet();
+        } else {
+          workspaceState.error = ev.error || '切换工作区失败';
+          showToast(`切换失败：${workspaceState.error}`, 3600);
+          if (activeSheet === 'workspace') renderWorkspaceSheet();
+        }
+        break;
+      }
+
+      case 'directoryListing': {
+        if (!ev.requestId || ev.requestId === workspaceState.dirReqSeq) {
+          workspaceState.dirLoading = false;
+          workspaceState.dirError = ev.ok === false ? (ev.error || '无法读取目录') : '';
+          if (ev.dir) workspaceState.browseDir = ev.dir;
+          workspaceState.browseParent = ev.parent || '';
+          if (Array.isArray(ev.quickRoots)) workspaceState.quickRoots = ev.quickRoots;
+          workspaceState.directories = Array.isArray(ev.directories) ? ev.directories : [];
+          if (activeSheet === 'workspace' && workspaceState.mode === 'browse') renderWorkspaceSheet();
+        }
+        break;
+      }
+
+      case 'directoryCreated': {
+        workspaceState.busy = false;
+        if (ev.ok && ev.path) {
+          showToast(`已创建文件夹：${ev.name || ev.path}`, 2400);
+          requestDirectoryListing(ev.path);
+        } else {
+          showToast(`创建失败：${ev.error || '未知错误'}`, 3200);
+          if (activeSheet === 'workspace') renderWorkspaceSheet();
+        }
+        break;
+      }
+
       case 'notice': {
         if (!ev.tabId || ev.tabId === selectedTabId) {
           showToast(ev.text, ev.durationMs || 3200);
@@ -1449,6 +1799,7 @@
     }
     readOnlyBanner.classList.toggle('hidden', !session?.readOnly);
     updateHeader();
+    updateInstanceBar();
     updateComposerControls();
   }
 
@@ -2920,6 +3271,11 @@
     openSheet('tools', 'ZeroG 工具箱与仪表盘');
     sheetBody.innerHTML = `
       <div class="tools-grid">
+        <button type="button" class="tool-tile" data-tool-open="workspace">
+          <span class="tool-tile-icon">📁</span>
+          <span class="tool-tile-title">工作区与目录</span>
+          <span class="tool-tile-sub">切换项目 · 浏览文件夹</span>
+        </button>
         <button type="button" class="tool-tile" data-tool-open="usage">
           <span class="tool-tile-icon">📊</span>
           <span class="tool-tile-title">额度与存储</span>
@@ -3154,6 +3510,159 @@
 
     sheetBody.innerHTML = html;
     if (keepScroll) sheetBody.scrollTop = prevScroll;
+  }
+
+  // ─── Sheet 4b: Workspace Switcher & Folder Browser ───
+  function openWorkspaceSheet(initialMode = 'list') {
+    workspaceState.mode = initialMode === 'browse' ? 'browse' : 'list';
+    workspaceState.loading = true;
+    workspaceState.error = '';
+    renderWorkspaceSheet();
+    sendCommand({ type: 'listWorkspaces', tabId: selectedTabId });
+    if (workspaceState.mode === 'browse') {
+      requestDirectoryListing(workspaceState.browseDir || workspaceState.currentCwd || '');
+    }
+  }
+
+  function requestDirectoryListing(dir = '') {
+    workspaceState.dirLoading = true;
+    workspaceState.dirError = '';
+    const reqId = ++workspaceState.dirReqSeq;
+    renderWorkspaceSheet();
+    sendCommand({ type: 'listDirectory', tabId: selectedTabId, dir: dir || '', requestId: reqId });
+  }
+
+  function renderWorkspaceSheet() {
+    const ro = Boolean(session?.readOnly);
+    const devLabel = session?.deviceName || '设备';
+    openSheet(
+      'workspace',
+      `📁 ${devLabel} · 工作区`,
+      `<button type="button" class="sheet-hdr-btn" data-ws-refresh>${workspaceState.loading || workspaceState.dirLoading ? '…' : '⟳ 刷新'}</button>`
+    );
+
+    const segHtml =
+      `<div class="tp-seg-row" style="margin-bottom:8px">` +
+        `<button type="button" class="tp-seg-btn ${workspaceState.mode === 'list' ? 'active' : ''}" style="flex:1" data-ws-tab="list">📌 工作区列表</button>` +
+        `<button type="button" class="tp-seg-btn ${workspaceState.mode === 'browse' ? 'active' : ''}" style="flex:1" data-ws-tab="browse">📂 浏览文件夹</button>` +
+      `</div>`;
+
+    let bodyHtml = '';
+    if (workspaceState.error) {
+      bodyHtml += `<div class="pair-error" style="margin-bottom:8px">${escHtml(workspaceState.error)}</div>`;
+    }
+
+    if (workspaceState.mode === 'list') {
+      const curPath = workspaceState.currentCwd || '';
+      const wsList = Array.isArray(workspaceState.workspaces) ? workspaceState.workspaces : [];
+      const canSwitch = workspaceState.canSwitch !== false && !ro;
+
+      bodyHtml +=
+        `<div class="dash-card" style="margin-bottom:8px">` +
+          `<div style="font-size:11.5px;color:var(--muted)">当前默认工作区</div>` +
+          `<div style="font-size:13.5px;font-weight:700;margin-top:2px">${escHtml(workspaceState.workspaceName || session?.workspaceName || '未设置')}</div>` +
+          (curPath ? `<div class="mob-ws-path">${escHtml(curPath)}</div>` : '') +
+        `</div>`;
+
+      if (canSwitch) {
+        bodyHtml +=
+          `<form id="mobWsDirectForm" class="pair-link-form" style="margin-bottom:10px">` +
+            `<input id="mobWsDirectInput" class="text-input" type="text" placeholder="输入或粘贴目标设备上的文件夹绝对路径" value="" />` +
+            `<button type="submit" class="secondary-btn" ${workspaceState.busy ? 'disabled' : ''}>切换</button>` +
+          `</form>`;
+      } else if (!ro && workspaceState.canSwitch === false) {
+        bodyHtml += `<div style="font-size:12px;color:var(--muted);margin-bottom:8px">当前连接到 VS Code 宿主（仅展示当前窗口工作区）；独立 ZeroG CLI 设备支持远程切换任意工作区。</div>`;
+      }
+
+      if (workspaceState.loading && !wsList.length) {
+        bodyHtml += `<div style="color:var(--muted);font-size:12.5px;padding:14px 4px;text-align:center">正在读取目标设备工作区…</div>`;
+      } else if (!wsList.length) {
+        bodyHtml += `<div style="color:var(--muted);font-size:12.5px;padding:14px 4px;text-align:center">暂无工作区记录，点击上方「📂 浏览文件夹」选择目录。</div>`;
+      } else {
+        bodyHtml += wsList
+          .map((w) => {
+            const isActive = Boolean(w.active);
+            const isPinned = Boolean(w.pinned);
+            const badge = w.sessionCount > 0 ? `<span class="device-badge">${w.sessionCount} 会话</span>` : '';
+            return `
+              <div class="mob-ws-row ${isActive ? 'active' : ''}">
+                <div class="mob-ws-main" ${canSwitch ? `data-ws-select="${escHtml(w.path)}"` : ''}>
+                  <div class="mob-ws-name">
+                    <span>${isActive ? '🟢' : '📁'} ${escHtml(w.name || w.path)}</span>
+                    ${badge}
+                  </div>
+                  <div class="mob-ws-path">${escHtml(w.path)}</div>
+                </div>
+                ${
+                  canSwitch
+                    ? `<div class="mob-ws-acts">
+                        <button type="button" class="mob-ws-btn" data-ws-newtab="${escHtml(w.path)}" title="在此工作区新建对话标签" ${workspaceState.busy ? 'disabled' : ''}>+ 新标签</button>
+                        <button type="button" class="mob-ws-btn ${isPinned ? 'pinned' : ''}" data-ws-pin="${escHtml(w.path)}" data-ws-pinned="${isPinned ? '1' : '0'}" title="${isPinned ? '取消置顶' : '置顶工作区'}">${isPinned ? '★' : '☆'}</button>
+                      </div>`
+                    : ''
+                }
+              </div>`;
+          })
+          .join('');
+      }
+    } else {
+      const canSwitch = workspaceState.canSwitch !== false && !ro;
+      const roots = Array.isArray(workspaceState.quickRoots) ? workspaceState.quickRoots : [];
+      if (roots.length) {
+        bodyHtml +=
+          `<div class="mob-ws-roots">` +
+          roots.map((r) => `<button type="button" class="mob-ws-root" data-dir-open="${escHtml(r.path)}">${escHtml(r.label || r.path)}</button>`).join('') +
+          `</div>`;
+      }
+
+      bodyHtml +=
+        `<div class="dash-card" style="margin-bottom:8px">` +
+          `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">` +
+            `<div class="mob-ws-path" style="margin:0;flex:1">${escHtml(workspaceState.browseDir || '正在加载…')}</div>` +
+            (workspaceState.browseParent ? `<button type="button" class="mob-ws-btn" data-dir-open="${escHtml(workspaceState.browseParent)}">⬆ 上级</button>` : '') +
+          `</div>` +
+          (canSwitch && workspaceState.browseDir
+            ? `<div style="display:flex;gap:6px;margin-top:8px">` +
+                `<button type="button" class="primary-btn" style="flex:1;padding:8px 10px;font-size:12.5px" data-ws-select="${escHtml(workspaceState.browseDir)}" ${workspaceState.busy ? 'disabled' : ''}>✓ 设为工作区</button>` +
+                `<button type="button" class="secondary-btn" style="padding:8px 10px;font-size:12.5px" data-ws-newtab="${escHtml(workspaceState.browseDir)}" ${workspaceState.busy ? 'disabled' : ''}>+ 新标签打开</button>` +
+                `<button type="button" class="secondary-btn" style="padding:8px 10px;font-size:12.5px" data-dir-mkdir ${workspaceState.busy ? 'disabled' : ''}>新建目录</button>` +
+              `</div>`
+            : '') +
+        `</div>`;
+
+      if (workspaceState.dirError) {
+        bodyHtml += `<div class="pair-error" style="margin-bottom:8px">${escHtml(workspaceState.dirError)}</div>`;
+      }
+
+      if (workspaceState.dirLoading) {
+        bodyHtml += `<div style="color:var(--muted);font-size:12.5px;padding:16px 4px;text-align:center">正在读取文件夹列表…</div>`;
+      } else if (!workspaceState.directories.length) {
+        bodyHtml += `<div style="color:var(--muted);font-size:12.5px;padding:16px 4px;text-align:center">此目录下没有子文件夹</div>`;
+      } else {
+        bodyHtml += workspaceState.directories
+          .map(
+            (d) =>
+              `<button type="button" class="mob-dir-item" data-dir-open="${escHtml(d.path)}">` +
+                `<span>📂</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(d.name)}</span><span style="color:var(--muted)">›</span>` +
+              `</button>`
+          )
+          .join('');
+      }
+    }
+
+    sheetBody.innerHTML = segHtml + bodyHtml;
+
+    const directForm = sheetBody.querySelector('#mobWsDirectForm');
+    if (directForm) {
+      directForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const p = sheetBody.querySelector('#mobWsDirectInput')?.value.trim();
+        if (!p) return;
+        workspaceState.busy = true;
+        renderWorkspaceSheet();
+        await sendCommand({ type: 'setWorkspace', tabId: selectedTabId, path: p, openNewTab: false });
+      });
+    }
   }
 
   // ─── Sheet 6: Usage, Official Quota & Local Storage (/usage · /storage) ───
@@ -3528,8 +4037,11 @@
   }
 
   // ─── Event Listeners ───
-  if (tabAccountBtn) tabAccountBtn.addEventListener('click', () => setLoginTab('account'));
-  if (tabPairBtn) tabPairBtn.addEventListener('click', () => setLoginTab('pair'));
+  if (authModeSwitchBtn) {
+    authModeSwitchBtn.addEventListener('click', () => {
+      setLoginMode(activeLoginMode === 'user' ? 'key' : 'user');
+    });
+  }
 
   if (accountLoginForm) {
     accountLoginForm.addEventListener('submit', (ev) => {
@@ -3545,38 +4057,82 @@
     });
   }
 
-  pairCodeInput.addEventListener('input', () => {
-    const digits = pairCodeInput.value.replace(/[^0-9]/g, '').slice(0, 6);
-    pairCodeInput.value = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
-  });
-
-  pairCodeForm.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    const digits = pairCodeInput.value.replace(/[^0-9]/g, '');
-    if (digits.length !== 6) {
-      showPairError('请输入 6 位数字配对码');
-      return;
-    }
-    performAuth({ pairCode: digits });
-  });
-
-  pairLinkForm.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    const raw = pairLinkInput.value.trim();
-    try {
-      const u = new URL(raw);
-      const r = u.searchParams.get('r') || u.searchParams.get('room');
-      const t = u.searchParams.get('t') || u.searchParams.get('token');
-      if (!r || !t) throw new Error('链接缺少房间或令牌参数');
-      if (nativeBridge && u.origin !== window.location.origin && typeof nativeBridge.openPairingUrl === 'function') {
-        nativeBridge.openPairingUrl(raw);
+  if (keyLoginForm) {
+    keyLoginForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const k = (accessKeyInput?.value || '').trim();
+      const lbl = (keyDeviceLabelInput?.value || '').trim();
+      if (!k) {
+        showPairError('请输入 Access Key');
         return;
       }
-      performAuth({ roomId: r, pairToken: t });
-    } catch (err) {
-      showPairError('配对链接格式无效：' + err.message);
-    }
-  });
+      performKeyOrOpenLogin(k, lbl);
+    });
+  }
+
+  if (openEnterBtn) {
+    openEnterBtn.addEventListener('click', () => {
+      const lbl = (openDeviceLabelInput?.value || '').trim();
+      performKeyOrOpenLogin('', lbl);
+    });
+  }
+
+  if (hubRefreshBtn) {
+    hubRefreshBtn.addEventListener('click', () => {
+      refreshAccountRooms(false).then(() => showToast('设备列表已刷新', 1600));
+    });
+  }
+
+  if (hubLogoutBtn) {
+    hubLogoutBtn.addEventListener('click', () => leaveApp('', true));
+  }
+
+  if (hubFilterBar) {
+    hubFilterBar.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-hub-filter]');
+      if (!btn) return;
+      hubFilter = btn.getAttribute('data-hub-filter') || 'all';
+      hubFilterBar.querySelectorAll('[data-hub-filter]').forEach((el) => {
+        el.classList.toggle('active', el === btn);
+      });
+      renderDevicesHub();
+    });
+  }
+
+  if (hubDevicesList) {
+    hubDevicesList.addEventListener('click', async (ev) => {
+      const tabRow = ev.target.closest('[data-open-tab]');
+      if (tabRow) {
+        ev.stopPropagation();
+        const rid = tabRow.getAttribute('data-open-device');
+        const tid = tabRow.getAttribute('data-open-tab');
+        showToast('正在连接设备…', 1500);
+        await attachAccountRoom(rid, false, tid);
+        return;
+      }
+      const card = ev.target.closest('[data-open-device]');
+      if (card) {
+        const rid = card.getAttribute('data-open-device');
+        showToast('正在连接设备…', 1500);
+        await attachAccountRoom(rid, false);
+      }
+    });
+  }
+
+  if (backToHubBtn) {
+    backToHubBtn.addEventListener('click', () => showDevicesHub());
+  }
+
+  if (deviceSwitcherPill) {
+    deviceSwitcherPill.addEventListener('click', () => {
+      renderDeviceSwitcherSheet();
+      refreshAccountRooms(true);
+    });
+  }
+
+  if (workspacePillBtn) {
+    workspacePillBtn.addEventListener('click', () => openWorkspaceSheet('list'));
+  }
 
   if (nativeBridge && nativeServerBar && nativeServerBtn) {
     nativeServerBar.classList.remove('hidden');
@@ -3604,6 +4160,10 @@
     }
     if (acState) {
       closeAutocomplete();
+      return true;
+    }
+    if (currentView === 'chat' && account) {
+      showDevicesHub();
       return true;
     }
     return false;
@@ -3691,6 +4251,11 @@
       openUsageSheet(true);
       return;
     }
+    if (btn.hasAttribute('data-ws-refresh')) {
+      if (workspaceState.mode === 'browse') requestDirectoryListing(workspaceState.browseDir || workspaceState.currentCwd || '');
+      else openWorkspaceSheet('list');
+      return;
+    }
     if (btn.hasAttribute('data-tp-to-usage')) {
       openUsageSheet(false);
       return;
@@ -3740,10 +4305,11 @@
   sheetBody.addEventListener('click', async (ev) => {
     const target = ev.target.closest(
       '[data-seg],[data-pick-tab],[data-close-tab],[data-sheet-newtab],[data-reload-history],[data-load-sid],[data-load-newtab-sid],' +
-      '[data-set-model],[data-set-effort],[data-switch-channel],[data-set-mode],[data-attach-room],[data-conn-refresh],[data-conn-server],[data-conn-logout],' +
+      '[data-set-model],[data-set-effort],[data-switch-channel],[data-set-mode],[data-attach-room],[data-go-hub],[data-conn-refresh],[data-conn-server],[data-conn-logout],' +
       '[data-tool-open],[data-pref-thinking],[data-pref-steer],[data-usage-to-tp],[data-usage-compact],[data-storage-toggle],[data-storage-act],[data-storage-cancel-clean],' +
       '[data-tp-scope],[data-tp-view],[data-tp-range],[data-tp-merge],[data-tp-toggle-ses],[data-copy-ip],[data-mcp-toggle],' +
-      '[data-web-sync],[data-web-refresh],[data-web-restart-bridge],[data-pull-url]'
+      '[data-web-sync],[data-web-refresh],[data-web-restart-bridge],[data-pull-url],' +
+      '[data-ws-tab],[data-ws-select],[data-ws-newtab],[data-ws-pin],[data-dir-open],[data-dir-mkdir]'
     );
     if (!target) return;
 
@@ -3846,7 +4412,8 @@
 
     if (target.hasAttribute('data-tool-open')) {
       const which = target.getAttribute('data-tool-open');
-      if (which === 'usage') openUsageSheet(false);
+      if (which === 'workspace') openWorkspaceSheet('list');
+      else if (which === 'usage') openUsageSheet(false);
       else if (which === 'tokenpanel') openTokenPanelSheet(false);
       else if (which === 'net') openNetDiagSheet(true);
       else if (which === 'mcp') openMcpSheet();
@@ -3968,10 +4535,78 @@
       return;
     }
 
+    if (target.hasAttribute('data-ws-tab')) {
+      const m = target.getAttribute('data-ws-tab') === 'browse' ? 'browse' : 'list';
+      workspaceState.mode = m;
+      if (m === 'browse') {
+        requestDirectoryListing(workspaceState.browseDir || workspaceState.currentCwd || '');
+      } else {
+        renderWorkspaceSheet();
+        if (!workspaceState.workspaces.length) {
+          workspaceState.loading = true;
+          sendCommand({ type: 'listWorkspaces', tabId: selectedTabId });
+        }
+      }
+      return;
+    }
+
+    if (target.hasAttribute('data-ws-select')) {
+      const p = target.getAttribute('data-ws-select');
+      if (!p) return;
+      workspaceState.busy = true;
+      renderWorkspaceSheet();
+      await sendCommand({ type: 'setWorkspace', tabId: selectedTabId, path: p, openNewTab: false });
+      return;
+    }
+
+    if (target.hasAttribute('data-ws-newtab')) {
+      ev.stopPropagation();
+      const p = target.getAttribute('data-ws-newtab');
+      if (!p) return;
+      workspaceState.busy = true;
+      renderWorkspaceSheet();
+      await sendCommand({ type: 'setWorkspace', tabId: selectedTabId, path: p, openNewTab: true });
+      return;
+    }
+
+    if (target.hasAttribute('data-ws-pin')) {
+      ev.stopPropagation();
+      const p = target.getAttribute('data-ws-pin');
+      const nextPinned = target.getAttribute('data-ws-pinned') !== '1';
+      await sendCommand({ type: 'pinWorkspace', tabId: selectedTabId, path: p, pinned: nextPinned });
+      return;
+    }
+
+    if (target.hasAttribute('data-dir-open')) {
+      const dir = target.getAttribute('data-dir-open') || '';
+      requestDirectoryListing(dir);
+      return;
+    }
+
+    if (target.hasAttribute('data-dir-mkdir')) {
+      const name = window.prompt('输入要新建的文件夹名称：', '');
+      if (!name || !name.trim()) return;
+      workspaceState.busy = true;
+      renderWorkspaceSheet();
+      await sendCommand({
+        type: 'createDirectory',
+        tabId: selectedTabId,
+        parentDir: workspaceState.browseDir || workspaceState.currentCwd || '',
+        name: name.trim(),
+      });
+      return;
+    }
+
+    if (target.hasAttribute('data-go-hub')) {
+      closeSheet();
+      showDevicesHub();
+      return;
+    }
+
     if (target.hasAttribute('data-attach-room')) {
       const rid = target.getAttribute('data-attach-room');
       closeSheet();
-      showToast('正在切换电脑…');
+      showToast('正在切换设备…');
       await attachAccountRoom(rid, true);
       return;
     }
@@ -4221,52 +4856,57 @@
     }
   });
 
-  // ─── Boot Sequence (P1-5 Fixed: No Dual-Login Race) ───
+  // ─── Boot Sequence (Account-Only + Antigravity All-Devices Hub) ───
   async function boot() {
     try {
       const h = await apiGet('/api/health');
-      setLoginTab(h.supportsUsers ? 'account' : 'pair');
+      serverAuthCaps = {
+        authRequired: Boolean(h.authRequired),
+        supportsUsers: Boolean(h.supportsUsers),
+        supportsKey: Boolean(h.supportsKey),
+      };
+      if (!serverAuthCaps.authRequired) setLoginMode('open');
+      else if (serverAuthCaps.supportsUsers) setLoginMode('user');
+      else if (serverAuthCaps.supportsKey) setLoginMode('key');
+      else setLoginMode('user');
     } catch (_) {
-      setLoginTab('account');
-    }
-
-    const params = new URLSearchParams(window.location.search);
-    const qrRoom = params.get('r') || params.get('room');
-    const qrToken = params.get('t') || params.get('token');
-
-    if (qrRoom && qrToken) {
-      try { window.history.replaceState({}, '', '/'); } catch (_) {}
-      pairAutoStatus.textContent = '正在通过二维码安全配对到电脑…';
-      pairAutoStatus.classList.remove('hidden');
-      const ok = await performAuth({ roomId: qrRoom, pairToken: qrToken }, false);
-      if (!ok) pairAutoStatus.classList.add('hidden');
-      return;
+      setLoginMode('user');
     }
 
     const storedAcct = loadStoredAccount();
-    if (storedAcct) {
+    if (storedAcct && storedAcct.accountToken) {
       saveAccount(storedAcct);
-      pairAutoStatus.textContent = `正在以账号 ${storedAcct.username} 自动连接电脑…`;
+      pairAutoStatus.textContent = `正在以账号 ${storedAcct.username} 加载设备列表…`;
       pairAutoStatus.classList.remove('hidden');
-      const ok = await attachAccountRoom(storedAcct.preferredRoomId || '', true);
-      // P1-5: If account is still present (transiently waiting/polling), do NOT fall back to old session auth!
-      if (ok || account) return;
-      pairAutoStatus.classList.add('hidden');
-    }
-
-    const stored = loadStoredSession();
-    if (stored) {
-      pairAutoStatus.textContent = `正在恢复连接到 ${stored.deviceName || '电脑'}…`;
-      pairAutoStatus.classList.remove('hidden');
-      const ok = await performAuth(
-        { roomId: stored.roomId, clientToken: stored.clientToken },
-        true
-      );
-      if (!ok) {
-        saveSession(null);
-        pairAutoStatus.classList.add('hidden');
+      try {
+        const res = await apiGet('/api/client/account-rooms', storedAcct.accountToken);
+        accountRooms = Array.isArray(res.rooms) ? res.rooms : [];
+        connectRoomsHubSse();
+        // If user previously selected an online machine, reconnect right into it; otherwise open All Devices Hub!
+        const prefOnline = storedAcct.preferredRoomId
+          ? accountRooms.find((r) => r.roomId === storedAcct.preferredRoomId && r.hostOnline)
+          : null;
+        if (prefOnline && accountRooms.length === 1) {
+          await attachAccountRoom(prefOnline.roomId, true);
+        } else {
+          showDevicesHub();
+        }
+        return;
+      } catch (err) {
+        if (err.status === 401) {
+          saveAccount(null);
+          saveSession(null);
+          pairAutoStatus.classList.add('hidden');
+          showPairError(err.message || '登录已过期，请重新输入账号密码登录。');
+          return;
+        }
+        // Transient network hiccup: show Hub and keep reconnecting
+        connectRoomsHubSse();
+        showDevicesHub();
+        return;
       }
     }
+    pairAutoStatus.classList.add('hidden');
   }
 
   boot();

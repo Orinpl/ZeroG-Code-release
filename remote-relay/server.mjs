@@ -24,7 +24,7 @@ import { createMcpGateway } from './mcpGateway.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.4.0';
+const RELAY_VERSION = '1.5.1';
 
 // ─── Configuration Loading ───
 function loadJsonIfExists(filePath) {
@@ -205,10 +205,41 @@ function signAccountToken(username, password) {
   const minIat = (ownerRevokedBefore.get(username) || 0) + 1;
   const now = Math.max(Date.now(), minIat);
   const payload = {
+    m: 'user',
     u: username,
     iat: now,
     exp: now + CONFIG.accountTokenTtlMs,
     ph: computePasswordFingerprint(username, password),
+  };
+  const bodyB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(bodyB64).digest('base64url');
+  return { token: `${bodyB64}.${sig}`, expiresAt: payload.exp };
+}
+
+function signKeyAccessToken(accessKey) {
+  const owner = '__key__';
+  const minIat = (ownerRevokedBefore.get(owner) || 0) + 1;
+  const now = Math.max(Date.now(), minIat);
+  const payload = {
+    m: 'key',
+    u: owner,
+    iat: now,
+    exp: now + CONFIG.accountTokenTtlMs,
+    kh: sha256Hex(accessKey).slice(0, 16),
+  };
+  const bodyB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(bodyB64).digest('base64url');
+  return { token: `${bodyB64}.${sig}`, expiresAt: payload.exp };
+}
+
+function signOpenAccessToken() {
+  const owner = '__open__';
+  const now = Date.now();
+  const payload = {
+    m: 'open',
+    u: owner,
+    iat: now,
+    exp: now + CONFIG.accountTokenTtlMs,
   };
   const bodyB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(bodyB64).digest('base64url');
@@ -237,11 +268,38 @@ function verifyAccountToken(token) {
   if (!payload || !payload.u || !payload.exp || Date.now() >= payload.exp) {
     return { ok: false, error: 'Account session expired, please sign in again.' };
   }
+  const mode = payload.m || 'user';
   const revokedBefore = ownerRevokedBefore.get(payload.u) || 0;
   if (revokedBefore > 0 && Number(payload.iat || 0) <= revokedBefore) {
     return { ok: false, error: 'Session was revoked by desktop host; please sign in again.' };
   }
-  const users = getUsersMap();
+
+  const policy = getAuthPolicy();
+  if (mode === 'open') {
+    if (policy.authRequired) {
+      return { ok: false, error: 'Server now requires authentication; please sign in.' };
+    }
+    return { ok: true, mode: 'open', username: 'Open Mode', ownerScope: '__open__', expiresAt: payload.exp, tokenHash };
+  }
+
+  if (mode === 'key') {
+    if (!policy.supportsKey) {
+      return { ok: false, error: 'Access Key login is no longer enabled on this server.' };
+    }
+    let matched = false;
+    for (const k of STATIC_ACCESS_KEYS) {
+      if (safeEqual(payload.kh || '', sha256Hex(k).slice(0, 16))) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return { ok: false, error: 'Access Key was rotated; please sign in again.' };
+    }
+    return { ok: true, mode: 'key', username: 'Access Key', ownerScope: '__key__', expiresAt: payload.exp, tokenHash };
+  }
+
+  const users = policy.users;
   const currentPass = users.get(payload.u);
   if (!currentPass) {
     return { ok: false, error: 'Account no longer exists or is disabled.' };
@@ -249,25 +307,84 @@ function verifyAccountToken(token) {
   if (!safeEqual(payload.ph || '', computePasswordFingerprint(payload.u, currentPass))) {
     return { ok: false, error: 'Password was changed; please sign in again.' };
   }
-  return { ok: true, username: payload.u, expiresAt: payload.exp, tokenHash };
+  return { ok: true, mode: 'user', username: payload.u, ownerScope: payload.u, expiresAt: payload.exp, tokenHash };
+}
+
+function canAccountAccessRoom(room, verified) {
+  if (!room || !verified?.ok) return false;
+  if (verified.mode === 'open') return true;
+  if (verified.mode === 'key') {
+    return room.authKind === 'key' || room.owner === 'key-user' || room.owner === 'open';
+  }
+  return room.owner === verified.ownerScope;
+}
+
+function serializeRoomForClient(r) {
+  return {
+    roomId: r.roomId,
+    deviceName: r.deviceName,
+    workspaceName: r.workspaceName,
+    cwd: r.cwd || '',
+    hostname: r.hostname || '',
+    hostType: r.hostType || 'vscode',
+    readOnly: Boolean(r.readOnly),
+    hostOnline: Boolean(r.hostRes && !r.hostRes.writableEnded),
+    hostConnectedAt: r.hostConnectedAt || 0,
+    createdAt: r.createdAt || 0,
+    tabsCount: Number(r.tabsCount || 0),
+    streamingCount: Number(r.streamingCount || 0),
+    pendingActionCount: Number(r.pendingActionCount || 0),
+    tabsPreview: Array.isArray(r.tabsPreview) ? r.tabsPreview : [],
+  };
+}
+
+function listRoomsForVerified(verified) {
+  const out = [];
+  for (const r of rooms.values()) {
+    if (!canAccountAccessRoom(r, verified)) continue;
+    out.push(serializeRoomForClient(r));
+  }
+  out.sort(
+    (a, b) =>
+      Number(b.hostOnline) - Number(a.hostOnline) ||
+      Number(b.pendingActionCount > 0) - Number(a.pendingActionCount > 0) ||
+      Number(b.streamingCount > 0) - Number(a.streamingCount > 0) ||
+      b.hostConnectedAt - a.hostConnectedAt
+  );
+  return out;
 }
 
 function listRoomsForOwner(username) {
-  const out = [];
-  for (const r of rooms.values()) {
-    if (r.owner !== username) continue;
-    out.push({
-      roomId: r.roomId,
-      deviceName: r.deviceName,
-      workspaceName: r.workspaceName,
-      readOnly: r.readOnly,
-      hostOnline: Boolean(r.hostRes && !r.hostRes.writableEnded),
-      hostConnectedAt: r.hostConnectedAt || 0,
-      createdAt: r.createdAt || 0,
-    });
+  return listRoomsForVerified({ ok: true, mode: 'user', ownerScope: username });
+}
+
+function updateRoomTabsMeta(room, tabs) {
+  if (!room || !Array.isArray(tabs)) return false;
+  let streamingCount = 0;
+  let pendingActionCount = 0;
+  const preview = [];
+  for (const t of tabs) {
+    if (t?.isStreaming) streamingCount += 1;
+    const pCnt = Number(t?.pendingActionCount ?? (Number(t?.pendingPermCount || 0) + Number(t?.pendingElicitCount || 0)));
+    pendingActionCount += pCnt;
+    if (preview.length < 4) {
+      preview.push({
+        tabId: String(t?.tabId || ''),
+        title: String(t?.title || 'New Conversation').slice(0, 60),
+        isStreaming: Boolean(t?.isStreaming),
+        modelLabel: String(t?.modelLabel || '').slice(0, 40),
+        cliBackend: String(t?.cliBackend || 'agy'),
+        pendingActionCount: pCnt,
+      });
+    }
   }
-  out.sort((a, b) => Number(b.hostOnline) - Number(a.hostOnline) || b.hostConnectedAt - a.hostConnectedAt);
-  return out;
+  const prevSig = JSON.stringify([room.tabsCount, room.streamingCount, room.pendingActionCount, room.tabsPreview]);
+  room.tabsCount = tabs.length;
+  room.streamingCount = streamingCount;
+  room.pendingActionCount = pendingActionCount;
+  room.tabsPreview = preview;
+  const nextSig = JSON.stringify([room.tabsCount, room.streamingCount, room.pendingActionCount, room.tabsPreview]);
+  return prevSig !== nextSig;
 }
 
 function randToken(bytes = 24) {
@@ -290,14 +407,14 @@ function generateUniquePairCode() {
 function verifyHostCredentials(body) {
   const policy = getAuthPolicy();
   if (!policy.authRequired) {
-    return { ok: true, owner: String(body?.username || 'open').trim() || 'open' };
+    return { ok: true, authKind: 'open', owner: String(body?.username || 'open').trim() || 'open' };
   }
 
   const accessKey = String(body?.accessKey || '').trim();
   if (policy.supportsKey && accessKey) {
     for (const k of STATIC_ACCESS_KEYS) {
       if (safeEqual(accessKey, k)) {
-        return { ok: true, owner: String(body?.username || 'key-user').trim() || 'key-user' };
+        return { ok: true, authKind: 'key', owner: String(body?.username || 'key-user').trim() || 'key-user' };
       }
     }
   }
@@ -307,7 +424,7 @@ function verifyHostCredentials(body) {
   if (policy.supportsUsers && username && password) {
     const expected = policy.users.get(username);
     if (expected && safeEqual(password, expected)) {
-      return { ok: true, owner: username };
+      return { ok: true, authKind: 'user', owner: username };
     }
   }
 
@@ -440,6 +557,19 @@ function writeSse(res, eventName, dataObj) {
 const rooms = new Map();
 /** @type {Map<string, string>} pairCode -> roomId */
 const pairCodeIndex = new Map();
+/** @type {Set<{ res: http.ServerResponse, verified: any }>} Live All-Devices Hub SSE subscribers */
+const roomsHubSubscribers = new Set();
+
+function broadcastRoomsHubUpdate() {
+  if (!roomsHubSubscribers.size) return;
+  for (const sub of [...roomsHubSubscribers]) {
+    if (!sub.res || sub.res.writableEnded || sub.res.destroyed) {
+      roomsHubSubscribers.delete(sub);
+      continue;
+    }
+    writeSse(sub.res, 'rooms', { rooms: listRoomsForVerified(sub.verified) });
+  }
+}
 
 const mcpGateway = createMcpGateway({
   config: CONFIG,
@@ -515,6 +645,7 @@ function destroyRoom(roomId, reason = 'host_stopped') {
   room.eventRing = [];
   room.latestSnapshot = null;
   rooms.delete(roomId);
+  broadcastRoomsHubUpdate();
 }
 
 function parseUserAgentLabel(ua) {
@@ -628,6 +759,9 @@ async function handleRequest(req, res) {
 
       const deviceName = String(body.deviceName || 'ZeroG Desktop').trim().slice(0, 80) || 'ZeroG Desktop';
       const workspaceName = String(body.workspaceName || '').trim().slice(0, 100);
+      const cwd = String(body.cwd || '').trim().slice(0, 260);
+      const hostname = String(body.hostname || '').trim().slice(0, 80);
+      const hostType = body.hostType === 'cli' ? 'cli' : 'vscode';
       const readOnly = Boolean(body.readOnly);
       const hostSecret = String(body.hostSecret || '').trim();
       const hostSecretHash = hostSecret ? sha256Hex(hostSecret) : '';
@@ -646,6 +780,10 @@ async function handleRequest(req, res) {
           }
           room.deviceName = deviceName;
           room.workspaceName = workspaceName;
+          room.cwd = cwd;
+          room.hostname = hostname;
+          room.hostType = hostType;
+          room.authKind = authRes.authKind || room.authKind || 'user';
           room.readOnly = readOnly;
           room.hostConnectedAt = Date.now();
           room.hostDisconnectedAt = 0;
@@ -664,6 +802,7 @@ async function handleRequest(req, res) {
         room = {
           roomId,
           owner: authRes.owner,
+          authKind: authRes.authKind || 'user',
           hostSecretHash: hostSecretHash || sha256Hex(randToken(24)),
           hostToken: randToken(32),
           pairToken: randToken(24),
@@ -671,7 +810,14 @@ async function handleRequest(req, res) {
           pairCodeExpiresAt: 0,
           deviceName,
           workspaceName,
+          cwd,
+          hostname,
+          hostType,
           readOnly,
+          tabsCount: 0,
+          streamingCount: 0,
+          pendingActionCount: 0,
+          tabsPreview: [],
           createdAt: Date.now(),
           hostConnectedAt: Date.now(),
           hostDisconnectedAt: 0,
@@ -685,6 +831,8 @@ async function handleRequest(req, res) {
         setRoomPairCode(room);
         rooms.set(roomId, room);
       }
+
+      broadcastRoomsHubUpdate();
 
       const baseUrl = getBaseUrl(req);
       const mobileUrl = `${baseUrl}/?r=${encodeURIComponent(room.roomId)}&t=${encodeURIComponent(room.pairToken)}`;
@@ -742,6 +890,7 @@ async function handleRequest(req, res) {
       for (const c of room.clients.values()) {
         if (c.res) writeSse(c.res, 'hostStatus', { online: true, readOnly: room.readOnly, deviceName: room.deviceName });
       }
+      broadcastRoomsHubUpdate();
 
       req.on('close', () => {
         if (room.hostRes !== res) return;
@@ -750,6 +899,7 @@ async function handleRequest(req, res) {
         for (const c of room.clients.values()) {
           if (c.res) writeSse(c.res, 'hostStatus', { online: false, readOnly: room.readOnly, deviceName: room.deviceName });
         }
+        broadcastRoomsHubUpdate();
         if (room.graceTimer) clearTimeout(room.graceTimer);
         room.graceTimer = setTimeout(() => {
           if (!room.hostRes) {
@@ -771,19 +921,44 @@ async function handleRequest(req, res) {
         return;
       }
 
+      let hubMetaChanged = false;
       if (typeof body.readOnly === 'boolean' && body.readOnly !== room.readOnly) {
         room.readOnly = body.readOnly;
+        hubMetaChanged = true;
         for (const c of room.clients.values()) {
           if (c.res) writeSse(c.res, 'hostStatus', { online: Boolean(room.hostRes), readOnly: room.readOnly, deviceName: room.deviceName });
         }
       }
-      if (typeof body.deviceName === 'string' && body.deviceName.trim()) {
+      if (typeof body.deviceName === 'string' && body.deviceName.trim() && body.deviceName.trim() !== room.deviceName) {
         room.deviceName = body.deviceName.trim().slice(0, 80);
+        hubMetaChanged = true;
+      }
+      if (typeof body.workspaceName === 'string' && body.workspaceName.trim() !== room.workspaceName) {
+        room.workspaceName = body.workspaceName.trim().slice(0, 100);
+        hubMetaChanged = true;
+        for (const c of room.clients.values()) {
+          if (c.res) {
+            writeSse(c.res, 'hostStatus', {
+              online: Boolean(room.hostRes),
+              readOnly: room.readOnly,
+              deviceName: room.deviceName,
+              workspaceName: room.workspaceName,
+              cwd: room.cwd || '',
+            });
+          }
+        }
+      }
+      if (typeof body.cwd === 'string' && body.cwd.trim() !== room.cwd) {
+        room.cwd = body.cwd.trim().slice(0, 260);
+        hubMetaChanged = true;
       }
 
       const targetClientId = String(body.targetClientId || '').trim();
 
       if (body.snapshot && typeof body.snapshot === 'object') {
+        if (Array.isArray(body.snapshot.tabs)) {
+          if (updateRoomTabsMeta(room, body.snapshot.tabs)) hubMetaChanged = true;
+        }
         room.seq += 1;
         const wrapped = { seq: room.seq, ts: Date.now(), snapshot: body.snapshot };
         if (!targetClientId) {
@@ -800,6 +975,9 @@ async function handleRequest(req, res) {
       if (events.length) {
         const stamped = [];
         for (const ev of events) {
+          if (ev?.type === 'tabsSummary' && Array.isArray(ev.tabs)) {
+            if (updateRoomTabsMeta(room, ev.tabs)) hubMetaChanged = true;
+          }
           room.seq += 1;
           const item = { seq: room.seq, ts: Date.now(), event: ev };
           stamped.push(item);
@@ -816,6 +994,8 @@ async function handleRequest(req, res) {
           writeSse(c.res, 'events', { items: stamped });
         }
       }
+
+      if (hubMetaChanged) broadcastRoomsHubUpdate();
 
       sendJson(res, 200, { ok: true, seq: room.seq });
       return;
@@ -928,10 +1108,61 @@ async function handleRequest(req, res) {
       const signed = signAccountToken(username, expected);
       sendJson(res, 200, {
         ok: true,
+        mode: 'user',
         username,
         accountToken: signed.token,
         expiresAt: signed.expiresAt,
         rooms: listRoomsForOwner(username),
+      });
+      return;
+    }
+
+    // 9a2. Phone Client Access Key / Open Login (enters the same All-Devices Hub!)
+    if (method === 'POST' && pathname === '/api/client/key-login') {
+      if (!checkRateLimit(`acct:${ip}`, 15, 5 * 60 * 1000)) {
+        sendJson(res, 429, { ok: false, error: '登录尝试次数过多，请几分钟后再试。' });
+        return;
+      }
+      const policy = getAuthPolicy();
+      const body = await readJsonBody(req, 32 * 1024);
+      if (!policy.authRequired) {
+        const signed = signOpenAccessToken();
+        const verified = { ok: true, mode: 'open', ownerScope: '__open__', username: 'Open Mode' };
+        sendJson(res, 200, {
+          ok: true,
+          mode: 'open',
+          username: 'Open Mode',
+          accountToken: signed.token,
+          expiresAt: signed.expiresAt,
+          rooms: listRoomsForVerified(verified),
+        });
+        return;
+      }
+      if (!policy.supportsKey) {
+        sendJson(res, 400, { ok: false, error: '当前服务器未开启 Access Key 登录，请使用账号密码登录。' });
+        return;
+      }
+      const key = String(body.accessKey || '').trim();
+      let matched = false;
+      for (const k of STATIC_ACCESS_KEYS) {
+        if (safeEqual(key, k)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        sendJson(res, 401, { ok: false, error: 'Access Key 错误。' });
+        return;
+      }
+      const signed = signKeyAccessToken(key);
+      const verified = { ok: true, mode: 'key', ownerScope: '__key__', username: 'Access Key' };
+      sendJson(res, 200, {
+        ok: true,
+        mode: 'key',
+        username: 'Access Key',
+        accountToken: signed.token,
+        expiresAt: signed.expiresAt,
+        rooms: listRoomsForVerified(verified),
       });
       return;
     }
@@ -950,9 +1181,38 @@ async function handleRequest(req, res) {
       }
       sendJson(res, 200, {
         ok: true,
+        mode: verified.mode,
         username: verified.username,
         expiresAt: verified.expiresAt,
-        rooms: listRoomsForOwner(verified.username),
+        rooms: listRoomsForVerified(verified),
+      });
+      return;
+    }
+
+    // 9b2. Live SSE Stream of All Connected Devices for the Devices Hub (Bearer accountToken or ?token=)
+    if (method === 'GET' && pathname === '/api/client/rooms-events') {
+      const token = getBearerToken(req, urlObj);
+      const verified = verifyAccountToken(token);
+      if (!verified.ok) {
+        sendJson(res, 401, { ok: false, error: verified.error });
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      const sub = { res, verified };
+      roomsHubSubscribers.add(sub);
+      writeSse(res, 'rooms', {
+        mode: verified.mode,
+        username: verified.username,
+        rooms: listRoomsForVerified(verified),
+      });
+      req.on('close', () => {
+        roomsHubSubscribers.delete(sub);
       });
       return;
     }
@@ -973,12 +1233,12 @@ async function handleRequest(req, res) {
       const label = String(body.label || '').trim().slice(0, 48) || parseUserAgentLabel(req.headers['user-agent']);
       const fullLabel = `${label} (${verified.username})`;
       const requestedRoomId = String(body.roomId || '').trim();
-      const owned = listRoomsForOwner(verified.username);
+      const owned = listRoomsForVerified(verified);
 
       let room = null;
       if (requestedRoomId) {
         const candidate = rooms.get(requestedRoomId);
-        if (candidate && candidate.owner === verified.username) {
+        if (candidate && canAccountAccessRoom(candidate, verified)) {
           room = candidate;
         }
       }
@@ -1000,11 +1260,11 @@ async function handleRequest(req, res) {
       // or reuse a stale offline record with the same (accountUser, label) to avoid ghost buildup.
       const prevClientId = String(body.prevClientId || '').trim();
       let client = prevClientId ? room.clients.get(prevClientId) : null;
-      if (!client || client.accountUser !== verified.username) {
+      if (!client || client.accountUser !== verified.ownerScope) {
         client = null;
         for (const existing of room.clients.values()) {
           if (
-            existing.accountUser === verified.username &&
+            existing.accountUser === verified.ownerScope &&
             existing.label === fullLabel &&
             (!existing.res || existing.res.writableEnded)
           ) {
@@ -1019,7 +1279,7 @@ async function handleRequest(req, res) {
         client = {
           clientId,
           clientToken,
-          accountUser: verified.username,
+          accountUser: verified.ownerScope,
           accountTokenHash: verified.tokenHash,
           accountTokenExp: verified.expiresAt,
           label: fullLabel,
@@ -1044,6 +1304,7 @@ async function handleRequest(req, res) {
         clientToken: client.clientToken,
         deviceName: room.deviceName,
         workspaceName: room.workspaceName,
+        hostType: room.hostType || 'vscode',
         readOnly: room.readOnly,
         hostOnline: Boolean(room.hostRes && !room.hostRes.writableEnded),
         rooms: owned,
@@ -1260,6 +1521,8 @@ async function handleRequest(req, res) {
         'getStorageSummary',
         'listWebConversations',
         'readFileSnippet',
+        'listWorkspaces',
+        'listDirectory',
       ]);
       if (room.readOnly && !READ_ONLY_ALLOWED.has(command.type)) {
         sendJson(res, 403, { ok: false, error: '当前电脑端设置为「仅查看」模式，不允许远程操作。' });
@@ -1310,6 +1573,13 @@ setInterval(() => {
     if (removedGhost) notifyHostClientsChanged(room);
     if (room.pairCode && now >= room.pairCodeExpiresAt && pairCodeIndex.get(room.pairCode) === room.roomId) {
       pairCodeIndex.delete(room.pairCode);
+    }
+  }
+  for (const sub of [...roomsHubSubscribers]) {
+    if (sub.res && !sub.res.writableEnded) {
+      writeSse(sub.res, 'ping', { ts: now });
+    } else {
+      roomsHubSubscribers.delete(sub);
     }
   }
   mcpGateway.tick(now);

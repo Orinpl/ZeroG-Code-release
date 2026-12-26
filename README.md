@@ -12,22 +12,27 @@
 
 ---
 
-## 最新版本（`v0.7.42`）
+## 最新版本（`v0.8.0`）
 
 | 交付产物 | 组件说明 | 版本 |
 |---|---|---|
-| `dist/zerog-code-0.7.42.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`） | `0.7.42` |
+| `dist/zerog-code-0.8.0.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`，内置独立 CLI 与薄壳共享后台模式） | `0.8.0` |
 | `dist/zerog-code-chrome-extension-2.8.4.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.8.4` |
 | `dist/zerog-remote-1.0.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持配置任意自建 VPS 中继） | `1.0.0` |
-| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 多机路由网关（`server.mjs`、`mcpGateway.mjs` 多机 `host_list`/`host_select` 路由、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.4.0` |
+| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 多机路由网关（`server.mjs` v1.5.1 All-Devices 多机总览大厅、手机端工作区切换与目录浏览、`mcpGateway.mjs` 多机路由、Mobile PWA、一键 `deploy.sh`、多用户 `users.json`） | `1.5.1` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 25 工具原生 MCP 多机路由/编排/补丁/文档解析/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.4` |
-| `skills/zerog-code-deploy/` | 全栈部署、`-UpdateOnly` 升级与 `-ConfigureHermes` 调优 Skill（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.7.42` |
-| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与多机路由校验 Skill（VPS Relay v1.4.0 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.7.42` |
-| `release.json` | 发布元数据与 SHA-256 校验值 | `0.7.42` |
+| `skills/zerog-code-deploy/` | 全栈部署、`-UpdateOnly` 升级与 `-ConfigureHermes` 调优 Skill（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.8.0` |
+| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与多机路由校验 Skill（VPS Relay v1.5.1 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.8.0` |
+| `release.json` | 发布元数据与 SHA-256 校验值 | `0.8.0` |
 
 ---
 
 ## 核心特性
+
+- **独立 ZeroG Code CLI、局域网多机互联、VS Code 单后台薄壳与手机端 All-Devices 大厅（`v0.8.0` / Relay `v1.5.1`）**：
+  - **独立 CLI 与 Web 工作台（`zerog` / `zerog-code`）**：脱离 VS Code / Cursor 独立运行，完整支持 `agy acp` / `hermes acp` 双引擎、工作区切换与远程文件夹浏览、跨工作区历史会话合并与 `--tui` 终端模式；支持 UDP 局域网自动发现与手动 IP / SSH 隧道多机互联，在一个界面内跨设备查看与操控局域网内全部 ZeroG CLI 实例。
+  - **VS Code 单后台薄壳共享（`agyTabs.useStandaloneCliDaemon`）**：插件默认连接并复用本机 ZeroG CLI 后台（`127.0.0.1:18768`），避免重复建立多个 ACP 进程，实现 IDE、浏览器与手机三端实时同步。
+  - **All Devices 多机总览大厅 & 手机端工作区切换（Relay `v1.5.1`）**：手机端移除扫码配对流程，支持账号 / Access Key 登录进入类似 Antigravity Remote App 的多设备总览大厅与顶部统一设备切换条，并支持在手机端直接切换远程设备工作区、浏览与新建文件夹。
 
 - **Native Web MCP 多机路由网关（Relay `v1.4.0`）与插件内置一键自动更新（`/update` · `v0.7.42`）**：
   - **单应用多机发现、跨轮次持久选机与单次定向执行**：无需在 Gemini 中重复绑定多个应用，新增 `host_list`（稳定序号 `#1`/`#2`、`shortId`、持久化别名、主机名、系统与实时工作区 `cwd`）与 `host_select`（跨 Gemini 无状态轮次保持选中态、支持别名设置与离线清理），并为全部 23 个工作区工具注入单次 `host` 覆盖参数，配合 VS Code `/web` 会话 `sid@shortId` 自动回流锚定、目标离线防误跳保护及 `/mcp/router` 统一路由入口。
