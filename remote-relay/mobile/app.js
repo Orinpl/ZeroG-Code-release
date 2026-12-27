@@ -1443,7 +1443,15 @@
     const lanVal = (nativeInfo?.lanUrl || (isLan ? window.location.origin : (lanItems[0]?.url || firstLan)) || '');
 
     let nativeModeHtml = '';
-    if (nativeBridge && typeof nativeBridge.switchMode === 'function') {
+    if (nativeBridge && typeof nativeBridge.openServerPicker === 'function') {
+      nativeModeHtml = `
+        <div class="transport-card">
+          <div class="transport-card-head">
+            <span class="transport-card-title">📱 客户端服务器选择列表</span>
+          </div>
+          <button type="button" class="primary-btn" style="width:100%" data-native-picker>📋 打开客户端服务器列表（实时检测 + 局域网扫描）</button>
+        </div>`;
+    } else if (nativeBridge && typeof nativeBridge.switchMode === 'function') {
       const curMode = nativeInfo?.mode || 'auto';
       nativeModeHtml = `
         <div class="transport-card">
@@ -2483,14 +2491,18 @@
     const isOnline = sseConnected && hostOnline && !waitingForAccountHost;
     connDot.className = 'conn-dot ' + (isOnline ? 'online' : (sseConnected || waitingForAccountHost) ? 'reconnecting' : 'offline');
     offlineBanner.classList.toggle('hidden', isOnline);
-    if (waitingForAccountHost && account) {
-      offlineBanner.textContent = `已登录账号 ${account.username} · 等待电脑端 VS Code 上线（自动重连中…）`;
-    } else if (!sseConnected) {
-      offlineBanner.textContent = isAccountSession()
-        ? '中继连接中断，正在通过固定账号自动重连…'
-        : '与中继服务器连接中断，正在自动重连…';
-    } else {
-      offlineBanner.textContent = '电脑端 VS Code 暂时离线，等待恢复…';
+    if (!isOnline) {
+      let msg = '电脑端 VS Code 暂时离线，等待恢复…';
+      if (waitingForAccountHost && account) {
+        msg = `已登录账号 ${account.username} · 等待电脑端上线（自动重连中…）`;
+      } else if (!sseConnected) {
+        msg = serverTransport === 'lan'
+          ? '局域网连接已断开（若已切换网络请点切换服务器）'
+          : (isAccountSession() ? '中继连接中断，正在自动重连…' : '与服务器连接中断，正在重连…');
+      }
+      offlineBanner.innerHTML =
+        `<span>${escHtml(msg)}</span>` +
+        `<button type="button" class="banner-switch-btn" data-offline-switch>切换服务器</button>`;
     }
     readOnlyBanner.classList.toggle('hidden', !session?.readOnly);
     updateHeader();
@@ -5230,10 +5242,23 @@
     nativeServerBar.classList.remove('hidden');
     try {
       const curUrl = nativeBridge.getServerUrl();
-      if (curUrl) nativeServerBtn.textContent = `⚙ 切换服务器（${curUrl.replace(/^https?:\/\//, '')}）`;
+      if (curUrl) nativeServerBtn.textContent = `📋 返回服务器列表（当前：${curUrl.replace(/^https?:\/\//, '')}）`;
     } catch (_) {}
     nativeServerBtn.addEventListener('click', () => {
-      try { nativeBridge.openServerSettings(); } catch (_) {}
+      try {
+        if (typeof nativeBridge.openServerPicker === 'function') nativeBridge.openServerPicker();
+        else nativeBridge.openServerSettings();
+      } catch (_) {}
+    });
+  }
+
+  if (offlineBanner) {
+    offlineBanner.addEventListener('click', (ev) => {
+      if (!ev.target.closest('[data-offline-switch]')) return;
+      if (nativeBridge && typeof nativeBridge.openServerPicker === 'function') {
+        try { nativeBridge.openServerPicker(); return; } catch (_) {}
+      }
+      renderTransportSheet();
     });
   }
 
@@ -5418,7 +5443,7 @@
       '[data-web-sync],[data-web-refresh],[data-web-restart-bridge],[data-pull-url],' +
       '[data-ws-tab],[data-ws-select],[data-ws-newtab],[data-ws-pin],[data-dir-open],[data-dir-mkdir],' +
       '[data-files-open],[data-files-download],[data-files-attach],[data-files-upload],[data-files-copy-dl],' +
-      '[data-open-transport],[data-switch-lan],[data-switch-server],[data-del-cached-server],[data-native-mode]'
+      '[data-open-transport],[data-switch-lan],[data-switch-server],[data-del-cached-server],[data-native-mode],[data-native-picker]'
     );
     if (!target) return;
 
@@ -5775,6 +5800,12 @@
         renderTransportSheet();
         showToast('已从服务器缓存移除', 1800);
       }
+      return;
+    }
+
+    if (target.hasAttribute('data-native-picker')) {
+      closeSheet();
+      try { nativeBridge?.openServerPicker?.(); } catch (_) {}
       return;
     }
 
