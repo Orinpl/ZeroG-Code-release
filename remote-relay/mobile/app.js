@@ -1216,20 +1216,29 @@
     const saved = loadSavedEndpoints();
     if (targetIsLan) {
       saveSavedEndpoints({ lanUrls: [clean, ...saved.lanUrls] });
-      if (nativeBridge?.connectLanUrl) {
-        try { nativeBridge.connectLanUrl(clean); return; } catch (_) {}
-      }
       const vpsHint = serverTransport === 'vps' ? window.location.origin : saved.vpsUrl;
       const hash = vpsHint ? `#vps=${encodeURIComponent(vpsHint)}` : '';
-      window.location.href = `${clean}/mobile${hash}`;
+      const targetUrl = `${clean}/mobile${hash}`;
+      if (nativeBridge && typeof nativeBridge.connectLanUrl === 'function') {
+        try { nativeBridge.connectLanUrl(clean); return; } catch (_) {}
+      }
+      // Compatibility with ZeroG Remote Android APK v1.0.0: openPairingUrl loads inside WebView instead of external browser!
+      if (nativeBridge && typeof nativeBridge.openPairingUrl === 'function') {
+        try { nativeBridge.openPairingUrl(targetUrl); return; } catch (_) {}
+      }
+      window.location.href = targetUrl;
     } else {
       saveSavedEndpoints({ vpsUrl: clean });
-      if (nativeBridge?.connectVpsUrl) {
-        try { nativeBridge.connectVpsUrl(clean); return; } catch (_) {}
-      }
       const lanHint = serverTransport === 'lan' ? window.location.origin : (saved.lanUrls[0] || '');
       const hash = lanHint ? `#lan=${encodeURIComponent(lanHint)}` : '';
-      window.location.href = `${clean}/${hash}`;
+      const targetUrl = `${clean}/${hash}`;
+      if (nativeBridge && typeof nativeBridge.connectVpsUrl === 'function') {
+        try { nativeBridge.connectVpsUrl(clean); return; } catch (_) {}
+      }
+      if (nativeBridge && typeof nativeBridge.openPairingUrl === 'function') {
+        try { nativeBridge.openPairingUrl(targetUrl); return; } catch (_) {}
+      }
+      window.location.href = targetUrl;
     }
   }
 
@@ -1242,12 +1251,14 @@
       try { nativeInfo = JSON.parse(nativeBridge.getConnectionInfo() || 'null'); } catch (_) {}
     }
 
-    // Collect known LAN endpoints from online rooms + saved endpoints
+    // Collect known LAN endpoints from online rooms + saved endpoints (prefer real 192.168/10 LAN IPs over virtual 172.x adapters)
     const lanItems = [];
     const seenLan = new Set();
     for (const r of accountRooms || []) {
-      const urls = Array.isArray(r.lanUrls) ? r.lanUrls : [];
-      for (const u of urls) {
+      const rawUrls = Array.isArray(r.lanUrls) ? r.lanUrls : [];
+      const hasPrimaryLan = rawUrls.some((u) => /^https?:\/\/(192\.168\.|10\.)/.test(u));
+      const filtered = hasPrimaryLan ? rawUrls.filter((u) => /^https?:\/\/(192\.168\.|10\.)/.test(u)) : rawUrls;
+      for (const u of filtered) {
         const norm = normalizeHttpUrl(u, '18768');
         if (norm && !seenLan.has(norm)) {
           seenLan.add(norm);
@@ -1258,6 +1269,7 @@
     for (const u of saved.lanUrls || []) {
       const norm = normalizeHttpUrl(u, '18768');
       if (norm && !seenLan.has(norm)) {
+        if (lanItems.length && /^https?:\/\/172\.(1[6-9]|2\d|3[0-1])\./.test(norm)) continue;
         seenLan.add(norm);
         lanItems.push({ url: norm, label: norm.replace(/^https?:\/\//, ''), online: false });
       }
@@ -1267,7 +1279,7 @@
     const lanVal = (nativeInfo?.lanUrl || (isLan ? window.location.origin : (lanItems[0]?.url || '')) || '');
 
     let nativeModeHtml = '';
-    if (nativeBridge) {
+    if (nativeBridge && typeof nativeBridge.switchMode === 'function') {
       const curMode = nativeInfo?.mode || 'auto';
       nativeModeHtml = `
         <div class="transport-card">
