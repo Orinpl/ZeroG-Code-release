@@ -25,7 +25,7 @@ import { createMcpGateway } from './mcpGateway.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.7.0';
+const RELAY_VERSION = '1.7.1';
 const MAX_FILE_TRANSFER_BYTES = 150 * 1024 * 1024;
 const MAX_TOTAL_TRANSFER_BYTES = 450 * 1024 * 1024;
 const FILE_TRANSFER_TTL_MS = 5 * 60 * 1000;
@@ -2148,6 +2148,8 @@ function createServer() {
 }
 
 const server = createServer();
+server.requestTimeout = 0;
+server.timeout = 0;
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 70000;
 
