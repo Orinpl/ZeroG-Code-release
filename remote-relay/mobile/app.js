@@ -1,6 +1,7 @@
 (function () {
   const STORAGE_KEY = 'zerog_remote_session_v1';
   const ACCOUNT_STORAGE_KEY = 'zerog_remote_account_v1';
+  const ENDPOINTS_STORAGE_KEY = 'zerog_remote_endpoints_v1';
   const POST_REPLY_STALL_MS = 15000;
   const NET_RESTRICTED_CODES = new Set(['CN', 'HK', 'MO', 'RU', 'BY', 'IR', 'KP', 'SY', 'CU']);
   const LOCAL_TOOL_NAMES = new Set([
@@ -28,13 +29,17 @@
   const authModeSwitchWrap = document.getElementById('authModeSwitchWrap');
   const authModeSwitchBtn = document.getElementById('authModeSwitchBtn');
   const pairError = document.getElementById('pairError');
+  const pairSubText = document.getElementById('pairSubText');
+  const pairTransportBtn = document.getElementById('pairTransportBtn');
   const nativeServerBar = document.getElementById('nativeServerBar');
   const nativeServerBtn = document.getElementById('nativeServerBtn');
   const nativeBridge = window.ZeroGNative || null;
 
-  // All Devices Hub (Antigravity Remote App style)
+  // All Devices Hub (DSH Overview)
   const devicesHubView = document.getElementById('devicesHubView');
   const hubSubTitle = document.getElementById('hubSubTitle');
+  const hubTransportBtn = document.getElementById('hubTransportBtn');
+  const hubTransportLabel = document.getElementById('hubTransportLabel');
   const hubRefreshBtn = document.getElementById('hubRefreshBtn');
   const hubLogoutBtn = document.getElementById('hubLogoutBtn');
   const hubStatsRow = document.getElementById('hubStatsRow');
@@ -42,6 +47,25 @@
   const hubDevicesList = document.getElementById('hubDevicesList');
   const hubEmptyState = document.getElementById('hubEmptyState');
   const hubEmptySub = document.getElementById('hubEmptySub');
+
+  // DSH Sidebar Drawer
+  const drawerMask = document.getElementById('drawerMask');
+  const dshDrawer = document.getElementById('dshDrawer');
+  const drawerToggleBtn = document.getElementById('drawerToggleBtn');
+  const drawerCloseBtn = document.getElementById('drawerCloseBtn');
+  const drawerTransportBtn = document.getElementById('drawerTransportBtn');
+  const drawerTransportLabel = document.getElementById('drawerTransportLabel');
+  const drawerNewTabBtn = document.getElementById('drawerNewTabBtn');
+  const drawerRefreshDevicesBtn = document.getElementById('drawerRefreshDevicesBtn');
+  const drawerDevicesList = document.getElementById('drawerDevicesList');
+  const drawerWorkspaceBtn = document.getElementById('drawerWorkspaceBtn');
+  const drawerWorkspaceLabel = document.getElementById('drawerWorkspaceLabel');
+  const drawerHistoryBtn = document.getElementById('drawerHistoryBtn');
+  const drawerTabsList = document.getElementById('drawerTabsList');
+  const drawerSwitchTransportBtn = document.getElementById('drawerSwitchTransportBtn');
+  const drawerConnBtn = document.getElementById('drawerConnBtn');
+  const heroWorkspaceBtn = document.getElementById('heroWorkspaceBtn');
+  const heroWorkspaceLabel = document.getElementById('heroWorkspaceLabel');
 
   const appView = document.getElementById('appView');
   const backToHubBtn = document.getElementById('backToHubBtn');
@@ -131,6 +155,9 @@
   let account = null; // { username, accountToken, mode, label, preferredRoomId }
   let accountRooms = [];
   let serverAuthCaps = { authRequired: true, supportsUsers: true, supportsKey: false };
+  let serverTransport = 'vps'; // 'lan' | 'vps'
+  let serverLanAddresses = [];
+  let drawerOpen = false;
   let activeLoginMode = 'user'; // 'user' | 'key' | 'open'
   let currentView = 'login'; // 'login' | 'hub' | 'chat'
   let hubFilter = 'all'; // 'all' | 'online' | 'cli' | 'vscode'
@@ -875,6 +902,299 @@
     }
   }
 
+  function loadSavedEndpoints() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(ENDPOINTS_STORAGE_KEY) || '{}');
+      return {
+        vpsUrl: typeof parsed.vpsUrl === 'string' ? parsed.vpsUrl : '',
+        lanUrls: Array.isArray(parsed.lanUrls) ? parsed.lanUrls.filter((x) => typeof x === 'string' && x) : [],
+      };
+    } catch (_) {
+      return { vpsUrl: '', lanUrls: [] };
+    }
+  }
+
+  function saveSavedEndpoints(patch = {}) {
+    const cur = loadSavedEndpoints();
+    const next = {
+      vpsUrl: typeof patch.vpsUrl === 'string' ? patch.vpsUrl.replace(/\/+$/, '') : cur.vpsUrl,
+      lanUrls: Array.isArray(patch.lanUrls)
+        ? [...new Set(patch.lanUrls.map((u) => String(u || '').trim().replace(/\/+$/, '')).filter(Boolean))].slice(0, 8)
+        : cur.lanUrls,
+    };
+    try { localStorage.setItem(ENDPOINTS_STORAGE_KEY, JSON.stringify(next)); } catch (_) {}
+    return next;
+  }
+
+  function normalizeHttpUrl(raw, defaultPort = '') {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) s = 'http://' + s;
+    try {
+      const u = new URL(s);
+      if (!u.port && defaultPort && u.protocol === 'http:' && !raw.includes(':80')) {
+        u.port = String(defaultPort);
+      }
+      return `${u.protocol}//${u.host}`;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function consumeUrlHandoffParams() {
+    const rawHash = String(window.location.hash || '').replace(/^#/, '');
+    if (!rawHash || (!rawHash.includes('vps=') && !rawHash.includes('lan='))) return;
+    const params = new URLSearchParams(rawHash);
+    const vps = normalizeHttpUrl(params.get('vps') || '');
+    const lan = normalizeHttpUrl(params.get('lan') || '', '18768');
+    const cur = loadSavedEndpoints();
+    const patch = {};
+    if (vps) patch.vpsUrl = vps;
+    if (lan) patch.lanUrls = [lan, ...cur.lanUrls];
+    if (Object.keys(patch).length) saveSavedEndpoints(patch);
+    try {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    } catch (_) {}
+  }
+
+  function reportDiscoveredLanCandidates() {
+    const cur = loadSavedEndpoints();
+    const found = [];
+    for (const r of accountRooms || []) {
+      if (Array.isArray(r.lanUrls)) {
+        for (const u of r.lanUrls) {
+          const norm = normalizeHttpUrl(u, '18768');
+          if (norm && !found.includes(norm)) found.push(norm);
+        }
+      }
+    }
+    if (serverTransport === 'lan') {
+      const origin = window.location.origin;
+      if (origin && !found.includes(origin)) found.unshift(origin);
+    }
+    if (found.length) {
+      saveSavedEndpoints({ lanUrls: [...found, ...cur.lanUrls] });
+      try {
+        nativeBridge?.reportLanCandidates?.(JSON.stringify(found));
+      } catch (_) {}
+    }
+  }
+
+  function updateTransportUI() {
+    const isLan = serverTransport === 'lan';
+    const fullLabel = isLan ? '局域网直连' : 'VPS 中转';
+    const shortLabel = isLan ? '局域网' : 'VPS';
+    if (hubTransportBtn) hubTransportBtn.classList.toggle('is-lan', isLan);
+    if (hubTransportLabel) hubTransportLabel.textContent = fullLabel;
+    if (drawerTransportBtn) drawerTransportBtn.classList.toggle('is-lan', isLan);
+    if (drawerTransportLabel) drawerTransportLabel.textContent = shortLabel;
+    if (pairSubText) {
+      pairSubText.textContent = isLan
+        ? '已连接到局域网 ZeroG CLI，免密直连本机及同网段设备'
+        : '登录 VPS 中继服务器，随时切换查看所有在线的 ZeroG 设备';
+    }
+  }
+
+  function openDrawer() {
+    drawerOpen = true;
+    appView?.classList.add('drawer-open');
+    renderDrawer();
+  }
+
+  function closeDrawer() {
+    drawerOpen = false;
+    appView?.classList.remove('drawer-open');
+  }
+
+  function renderDrawer() {
+    const list = Array.isArray(accountRooms) ? accountRooms : [];
+    const curRoom = session ? list.find((r) => r.roomId === session.roomId) : null;
+    const wsName = curRoom?.workspaceName || session?.workspaceName || '选择工作区';
+
+    if (drawerWorkspaceLabel) drawerWorkspaceLabel.textContent = wsName;
+    if (heroWorkspaceLabel) heroWorkspaceLabel.textContent = wsName;
+
+    if (drawerDevicesList) {
+      if (!list.length) {
+        drawerDevicesList.innerHTML = '<div style="font-size:12px;color:var(--caption);padding:6px 10px">暂无在线设备</div>';
+      } else {
+        drawerDevicesList.innerHTML = list
+          .map((r) => {
+            const isCur = Boolean(session && session.roomId === r.roomId);
+            const badges = [];
+            if (r.streamingCount > 0) badges.push(`<span class="dsh-nav-badge live">● ${r.streamingCount}</span>`);
+            if (r.pendingActionCount > 0) badges.push(`<span class="dsh-nav-badge alert">!${r.pendingActionCount}</span>`);
+            return `
+              <button type="button" class="dsh-nav-row ${isCur ? 'active' : ''} ${r.hostOnline ? '' : 'offline'}" data-drawer-device="${escHtml(r.roomId)}">
+                <span class="conn-dot mini ${r.hostOnline ? 'online' : 'offline'}"></span>
+                <span class="dsh-nav-place">
+                  <span class="dsh-nav-host">${escHtml(r.deviceName || r.roomId)}</span>
+                  ${r.workspaceName ? `<span class="dsh-nav-dir">${escHtml(r.workspaceName)}</span>` : ''}
+                </span>
+                ${badges.join('')}
+              </button>`;
+          })
+          .join('');
+      }
+    }
+
+    if (drawerTabsList) {
+      const openTabs = Array.isArray(tabs) ? tabs : [];
+      if (!openTabs.length) {
+        drawerTabsList.innerHTML = '<div style="font-size:12px;color:var(--caption);padding:6px 10px">暂无打开的会话</div>';
+      } else {
+        drawerTabsList.innerHTML = openTabs
+          .map((t) => {
+            const isCur = t.tabId === selectedTabId;
+            const alertN = Number(t.pendingActionCount ?? ((t.pendingPermCount || 0) + (t.pendingElicitCount || 0)));
+            return `
+              <button type="button" class="dsh-nav-row ${isCur ? 'active' : ''}" data-drawer-tab="${escHtml(t.tabId)}">
+                <span class="dsh-nav-icon">${t.isStreaming ? '🔵' : (alertN > 0 ? '🔴' : '💬')}</span>
+                <span class="dsh-nav-text">${escHtml(t.title || 'New Conversation')}</span>
+                ${alertN > 0 ? `<span class="dsh-nav-badge alert">${alertN}</span>` : ''}
+              </button>`;
+          })
+          .join('');
+      }
+    }
+  }
+
+  function navigateToEndpoint(rawUrl, targetIsLan) {
+    const clean = normalizeHttpUrl(rawUrl, targetIsLan ? '18768' : '');
+    if (!clean) {
+      showToast('请输入有效的服务器地址');
+      return;
+    }
+    const saved = loadSavedEndpoints();
+    if (targetIsLan) {
+      saveSavedEndpoints({ lanUrls: [clean, ...saved.lanUrls] });
+      if (nativeBridge?.connectLanUrl) {
+        try { nativeBridge.connectLanUrl(clean); return; } catch (_) {}
+      }
+      const vpsHint = serverTransport === 'vps' ? window.location.origin : saved.vpsUrl;
+      const hash = vpsHint ? `#vps=${encodeURIComponent(vpsHint)}` : '';
+      window.location.href = `${clean}/mobile${hash}`;
+    } else {
+      saveSavedEndpoints({ vpsUrl: clean });
+      if (nativeBridge?.connectVpsUrl) {
+        try { nativeBridge.connectVpsUrl(clean); return; } catch (_) {}
+      }
+      const lanHint = serverTransport === 'lan' ? window.location.origin : (saved.lanUrls[0] || '');
+      const hash = lanHint ? `#lan=${encodeURIComponent(lanHint)}` : '';
+      window.location.href = `${clean}/${hash}`;
+    }
+  }
+
+  function renderTransportSheet() {
+    openSheet('transport', '📡 连接通道（局域网 / VPS 中转）');
+    const saved = loadSavedEndpoints();
+    const isLan = serverTransport === 'lan';
+    let nativeInfo = null;
+    if (nativeBridge?.getConnectionInfo) {
+      try { nativeInfo = JSON.parse(nativeBridge.getConnectionInfo() || 'null'); } catch (_) {}
+    }
+
+    // Collect known LAN endpoints from online rooms + saved endpoints
+    const lanItems = [];
+    const seenLan = new Set();
+    for (const r of accountRooms || []) {
+      const urls = Array.isArray(r.lanUrls) ? r.lanUrls : [];
+      for (const u of urls) {
+        const norm = normalizeHttpUrl(u, '18768');
+        if (norm && !seenLan.has(norm)) {
+          seenLan.add(norm);
+          lanItems.push({ url: norm, label: r.deviceName || norm, online: Boolean(r.hostOnline) });
+        }
+      }
+    }
+    for (const u of saved.lanUrls || []) {
+      const norm = normalizeHttpUrl(u, '18768');
+      if (norm && !seenLan.has(norm)) {
+        seenLan.add(norm);
+        lanItems.push({ url: norm, label: norm.replace(/^https?:\/\//, ''), online: false });
+      }
+    }
+
+    const vpsVal = (nativeInfo?.vpsUrl || (!isLan ? window.location.origin : saved.vpsUrl) || '');
+    const lanVal = (nativeInfo?.lanUrl || (isLan ? window.location.origin : (lanItems[0]?.url || '')) || '');
+
+    let nativeModeHtml = '';
+    if (nativeBridge) {
+      const curMode = nativeInfo?.mode || 'auto';
+      nativeModeHtml = `
+        <div class="transport-card">
+          <div class="transport-card-head">
+            <span class="transport-card-title">📱 客户端智能切换模式</span>
+          </div>
+          <div class="transport-mode-row">
+            <button type="button" class="transport-mode-btn ${curMode === 'auto' ? 'active' : ''}" data-native-mode="auto">⚡ 自动优先局域网</button>
+            <button type="button" class="transport-mode-btn ${curMode === 'lan' ? 'active' : ''}" data-native-mode="lan">📡 仅局域网</button>
+            <button type="button" class="transport-mode-btn ${curMode === 'vps' ? 'active' : ''}" data-native-mode="vps">☁ 仅 VPS</button>
+          </div>
+          <button type="button" class="secondary-btn" style="width:100%;margin-top:2px" data-conn-server>🔍 打开客户端扫描器（UDP 局域网自动发现）</button>
+        </div>`;
+    }
+
+    const lanListHtml = lanItems.length
+      ? lanItems
+          .map(
+            (it) => `
+          <button type="button" class="list-item ${isLan && window.location.origin === it.url ? 'active' : ''}" data-switch-lan="${escHtml(it.url)}">
+            <div class="list-main">
+              <div class="list-title">⚡ ${escHtml(it.label)}</div>
+              <div class="list-sub">${escHtml(it.url)}</div>
+            </div>
+            <span style="color:var(--green);font-size:12px">${isLan && window.location.origin === it.url ? '当前' : '直连 →'}</span>
+          </button>`
+          )
+          .join('')
+      : '<div style="font-size:12px;color:var(--caption);padding:4px 2px">暂无已记录的局域网节点，可在下方手动输入电脑局域网 IP:18768</div>';
+
+    sheetBody.innerHTML = `
+      <div class="dash-card" style="margin-bottom:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <span style="font-size:12px;color:var(--muted)">当前连接通道</span>
+          <span class="transport-pill sm ${isLan ? 'is-lan' : ''}"><span class="tp-dot"></span>${isLan ? '局域网直连' : 'VPS 中转'}</span>
+        </div>
+        <div style="font-size:12px;font-family:var(--font-mono);color:var(--fg-secondary);word-break:break-all;margin-top:4px">${escHtml(window.location.origin)}</div>
+      </div>
+
+      ${nativeModeHtml}
+
+      <div class="transport-card ${isLan ? 'active-lan' : ''}">
+        <div class="transport-card-head">
+          <span class="transport-card-title">⚡ 局域网直连（同 Wi-Fi 零延迟）</span>
+        </div>
+        ${lanListHtml}
+        <form id="switchLanForm" class="pair-link-form" style="margin-top:4px">
+          <input id="switchLanInput" class="text-input" type="text" placeholder="例如：192.168.1.50:18768" value="${escHtml(lanVal)}" />
+          <button type="submit" class="primary-btn" style="padding:0 14px;height:40px;margin:0">直连</button>
+        </form>
+      </div>
+
+      <div class="transport-card ${!isLan ? 'active' : ''}">
+        <div class="transport-card-head">
+          <span class="transport-card-title">☁ VPS 远程中转（外出 4G/5G 可用）</span>
+        </div>
+        <form id="switchVpsForm" class="pair-link-form">
+          <input id="switchVpsInput" class="text-input" type="url" placeholder="https://remote.example.com 或 http://ip:18766" value="${escHtml(vpsVal)}" />
+          <button type="submit" class="primary-btn" style="padding:0 14px;height:40px;margin:0">中转</button>
+        </form>
+      </div>
+    `;
+
+    sheetBody.querySelector('#switchLanForm')?.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const val = sheetBody.querySelector('#switchLanInput')?.value.trim();
+      if (val) navigateToEndpoint(val, true);
+    });
+    sheetBody.querySelector('#switchVpsForm')?.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const val = sheetBody.querySelector('#switchVpsInput')?.value.trim();
+      if (val) navigateToEndpoint(val, false);
+    });
+  }
+
   function renderDevicesHub() {
     if (!devicesHubView) return;
     const list = Array.isArray(accountRooms) ? accountRooms : [];
@@ -883,10 +1203,11 @@
     const alertCount = list.reduce((acc, r) => acc + Number(r.pendingActionCount || 0), 0);
 
     if (hubSubTitle) {
-      hubSubTitle.textContent = account
-        ? `${account.username} · ${onlineCount}/${list.length} 台在线`
-        : 'ZeroG Remote';
+      const modeTag = serverTransport === 'lan' ? '局域网直连' : (account?.username || 'VPS 中转');
+      hubSubTitle.textContent = `${modeTag} · ${onlineCount}/${list.length} 台在线`;
     }
+    reportDiscoveredLanCandidates();
+    renderDrawer();
 
     if (hubStatsRow) {
       hubStatsRow.innerHTML = `
@@ -984,6 +1305,7 @@
       const wsLabel = curRoom?.workspaceName || session?.workspaceName || '工作区';
       workspacePillLabel.textContent = wsLabel;
     }
+    renderDrawer();
     if (hubOtherAlertBadge) {
       const otherAlerts = list
         .filter((r) => !session || r.roomId !== session.roomId)
@@ -1398,6 +1720,7 @@
           selectedTabId = ev.activeTabId;
         }
         updateHeader();
+        renderDrawer();
         if (activeSheet === 'tabs') renderTabsSheet();
         break;
       }
@@ -1818,9 +2141,9 @@
       return;
     }
     headerTitle.textContent = cur?.title || (tabs.length ? 'ZeroG Code' : '暂无打开的标签页');
-    const dev = session?.deviceName || 'Desktop';
     const tabCountStr = tabs.length ? `${tabs.length} 标签` : '点 + 新建';
-    headerSub.textContent = (isAccountSession() ? `[${account.username}] ` : '') + `${dev} · ${tabCountStr}`;
+    const transportTag = serverTransport === 'lan' ? '局域网' : 'VPS';
+    headerSub.textContent = `· ${transportTag} · ${tabCountStr}`;
   }
 
   function getModelDisplay(t) {
@@ -3271,6 +3594,11 @@
     openSheet('tools', 'ZeroG 工具箱与仪表盘');
     sheetBody.innerHTML = `
       <div class="tools-grid">
+        <button type="button" class="tool-tile" data-tool-open="transport">
+          <span class="tool-tile-icon">📡</span>
+          <span class="tool-tile-title">局域网 / VPS 通道</span>
+          <span class="tool-tile-sub">${serverTransport === 'lan' ? '当前：局域网直连' : '当前：VPS 中转'}</span>
+        </button>
         <button type="button" class="tool-tile" data-tool-open="workspace">
           <span class="tool-tile-icon">📁</span>
           <span class="tool-tile-title">工作区与目录</span>
@@ -4014,7 +4342,8 @@
       <div class="kv-row"><span class="kv-key">控制权限</span><span class="kv-val">${session?.readOnly ? '仅查看' : '完整双向操控'}</span></div>
       ${roomsHtml}
       <button type="button" class="secondary-btn" style="margin-top:8px" data-conn-refresh>${acctMode ? '刷新电脑列表与快照' : '刷新桌面状态快照'}</button>
-      ${nativeBridge ? `<button type="button" class="secondary-btn" data-conn-server>⚙ 切换 VPS 中继服务器</button>` : ''}
+      <button type="button" class="secondary-btn" data-open-transport>📡 切换局域网直连 / VPS 中转</button>
+      ${nativeBridge ? `<button type="button" class="secondary-btn" data-conn-server>⚙ 打开客户端连接管理</button>` : ''}
       <button type="button" class="danger-btn" data-conn-logout>${acctMode ? '退出账号登录' : '断开并退出配对'}</button>
     `;
 
@@ -4120,7 +4449,119 @@
   }
 
   if (backToHubBtn) {
-    backToHubBtn.addEventListener('click', () => showDevicesHub());
+    backToHubBtn.addEventListener('click', () => {
+      closeDrawer();
+      showDevicesHub();
+    });
+  }
+
+  if (pairTransportBtn) {
+    pairTransportBtn.addEventListener('click', () => renderTransportSheet());
+  }
+
+  if (hubTransportBtn) {
+    hubTransportBtn.addEventListener('click', () => renderTransportSheet());
+  }
+
+  if (drawerToggleBtn) {
+    drawerToggleBtn.addEventListener('click', () => {
+      if (drawerOpen) closeDrawer();
+      else openDrawer();
+    });
+  }
+
+  if (drawerCloseBtn) {
+    drawerCloseBtn.addEventListener('click', () => closeDrawer());
+  }
+
+  if (drawerMask) {
+    drawerMask.addEventListener('click', () => closeDrawer());
+  }
+
+  if (drawerTransportBtn) {
+    drawerTransportBtn.addEventListener('click', () => {
+      closeDrawer();
+      renderTransportSheet();
+    });
+  }
+
+  if (drawerSwitchTransportBtn) {
+    drawerSwitchTransportBtn.addEventListener('click', () => {
+      closeDrawer();
+      renderTransportSheet();
+    });
+  }
+
+  if (drawerConnBtn) {
+    drawerConnBtn.addEventListener('click', () => {
+      closeDrawer();
+      renderConnSheet();
+    });
+  }
+
+  if (drawerNewTabBtn) {
+    drawerNewTabBtn.addEventListener('click', async () => {
+      closeDrawer();
+      if (session?.readOnly) return;
+      await sendCommand({ type: 'newTab' });
+      showToast('已新建对话标签页');
+    });
+  }
+
+  if (drawerRefreshDevicesBtn) {
+    drawerRefreshDevicesBtn.addEventListener('click', () => {
+      refreshAccountRooms(false).then(() => showToast('设备列表已刷新', 1500));
+    });
+  }
+
+  if (drawerWorkspaceBtn) {
+    drawerWorkspaceBtn.addEventListener('click', () => {
+      closeDrawer();
+      openWorkspaceSheet('list');
+    });
+  }
+
+  if (heroWorkspaceBtn) {
+    heroWorkspaceBtn.addEventListener('click', () => openWorkspaceSheet('list'));
+  }
+
+  if (drawerHistoryBtn) {
+    drawerHistoryBtn.addEventListener('click', () => {
+      closeDrawer();
+      tabsSheetSegment = 'history';
+      if (!pastSessions.length) {
+        pastSessionsLoading = true;
+        sendCommand({ type: 'listSessions', tabId: selectedTabId, allWorkspaces: historyAllWorkspaces });
+      }
+      renderTabsSheet();
+    });
+  }
+
+  if (drawerDevicesList) {
+    drawerDevicesList.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('[data-drawer-device]');
+      if (!btn) return;
+      const rid = btn.getAttribute('data-drawer-device');
+      closeDrawer();
+      if (rid && rid !== session?.roomId) {
+        showToast('正在切换设备…', 1500);
+        await attachAccountRoom(rid, false);
+      }
+    });
+  }
+
+  if (drawerTabsList) {
+    drawerTabsList.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('[data-drawer-tab]');
+      if (!btn) return;
+      const tid = btn.getAttribute('data-drawer-tab');
+      closeDrawer();
+      if (tid) {
+        selectedTabId = tid;
+        renderCurrentTab();
+        await sendCommand({ type: 'selectTab', tabId: tid });
+      }
+    });
   }
 
   if (deviceSwitcherPill) {
@@ -4160,6 +4601,10 @@
     }
     if (acState) {
       closeAutocomplete();
+      return true;
+    }
+    if (drawerOpen) {
+      closeDrawer();
       return true;
     }
     if (currentView === 'chat' && account) {
@@ -4309,7 +4754,8 @@
       '[data-tool-open],[data-pref-thinking],[data-pref-steer],[data-usage-to-tp],[data-usage-compact],[data-storage-toggle],[data-storage-act],[data-storage-cancel-clean],' +
       '[data-tp-scope],[data-tp-view],[data-tp-range],[data-tp-merge],[data-tp-toggle-ses],[data-copy-ip],[data-mcp-toggle],' +
       '[data-web-sync],[data-web-refresh],[data-web-restart-bridge],[data-pull-url],' +
-      '[data-ws-tab],[data-ws-select],[data-ws-newtab],[data-ws-pin],[data-dir-open],[data-dir-mkdir]'
+      '[data-ws-tab],[data-ws-select],[data-ws-newtab],[data-ws-pin],[data-dir-open],[data-dir-mkdir],' +
+      '[data-open-transport],[data-switch-lan],[data-native-mode]'
     );
     if (!target) return;
 
@@ -4412,7 +4858,8 @@
 
     if (target.hasAttribute('data-tool-open')) {
       const which = target.getAttribute('data-tool-open');
-      if (which === 'workspace') openWorkspaceSheet('list');
+      if (which === 'transport') renderTransportSheet();
+      else if (which === 'workspace') openWorkspaceSheet('list');
       else if (which === 'usage') openUsageSheet(false);
       else if (which === 'tokenpanel') openTokenPanelSheet(false);
       else if (which === 'net') openNetDiagSheet(true);
@@ -4594,6 +5041,24 @@
         parentDir: workspaceState.browseDir || workspaceState.currentCwd || '',
         name: name.trim(),
       });
+      return;
+    }
+
+    if (target.hasAttribute('data-open-transport')) {
+      renderTransportSheet();
+      return;
+    }
+
+    if (target.hasAttribute('data-switch-lan')) {
+      const url = target.getAttribute('data-switch-lan');
+      if (url) navigateToEndpoint(url, true);
+      return;
+    }
+
+    if (target.hasAttribute('data-native-mode')) {
+      const mode = target.getAttribute('data-native-mode');
+      closeSheet();
+      try { nativeBridge?.switchMode?.(mode); } catch (_) {}
       return;
     }
 
@@ -4856,38 +5321,55 @@
     }
   });
 
-  // ─── Boot Sequence (Account-Only + Antigravity All-Devices Hub) ───
+  // ─── Boot Sequence (Dual-Mode LAN Direct & VPS Relay + DSH Hub) ───
   async function boot() {
+    consumeUrlHandoffParams();
     try {
       const h = await apiGet('/api/health');
+      serverTransport = (h.transport === 'lan' || h.service === 'zerog-lan-direct') ? 'lan' : 'vps';
+      serverLanAddresses = Array.isArray(h.lanAddresses) ? h.lanAddresses : [];
       serverAuthCaps = {
         authRequired: Boolean(h.authRequired),
         supportsUsers: Boolean(h.supportsUsers),
         supportsKey: Boolean(h.supportsKey),
       };
+      const curOrigin = window.location.origin;
+      const savedEp = loadSavedEndpoints();
+      if (serverTransport === 'lan') {
+        saveSavedEndpoints({ lanUrls: [curOrigin, ...savedEp.lanUrls] });
+      } else {
+        saveSavedEndpoints({ vpsUrl: curOrigin });
+      }
+      updateTransportUI();
+
       if (!serverAuthCaps.authRequired) setLoginMode('open');
       else if (serverAuthCaps.supportsUsers) setLoginMode('user');
       else if (serverAuthCaps.supportsKey) setLoginMode('key');
       else setLoginMode('user');
     } catch (_) {
+      updateTransportUI();
       setLoginMode('user');
     }
 
     const storedAcct = loadStoredAccount();
     if (storedAcct && storedAcct.accountToken) {
       saveAccount(storedAcct);
-      pairAutoStatus.textContent = `正在以账号 ${storedAcct.username} 加载设备列表…`;
+      pairAutoStatus.textContent = serverTransport === 'lan'
+        ? '正在通过局域网直连加载设备…'
+        : `正在以账号 ${storedAcct.username} 加载设备列表…`;
       pairAutoStatus.classList.remove('hidden');
       try {
         const res = await apiGet('/api/client/account-rooms', storedAcct.accountToken);
         accountRooms = Array.isArray(res.rooms) ? res.rooms : [];
+        reportDiscoveredLanCandidates();
         connectRoomsHubSse();
-        // If user previously selected an online machine, reconnect right into it; otherwise open All Devices Hub!
         const prefOnline = storedAcct.preferredRoomId
           ? accountRooms.find((r) => r.roomId === storedAcct.preferredRoomId && r.hostOnline)
           : null;
-        if (prefOnline && accountRooms.length === 1) {
+        if (prefOnline) {
           await attachAccountRoom(prefOnline.roomId, true);
+        } else if (accountRooms.length === 1 && accountRooms[0].hostOnline) {
+          await attachAccountRoom(accountRooms[0].roomId, true);
         } else {
           showDevicesHub();
         }
@@ -4896,16 +5378,35 @@
         if (err.status === 401) {
           saveAccount(null);
           saveSession(null);
+          // In open LAN mode, CLI restart rotates ephemeral secret — silently re-enter!
+          if (serverTransport === 'lan' && !serverAuthCaps.authRequired) {
+            const ok = await performKeyOrOpenLogin('', 'LAN Mobile');
+            if (ok && accountRooms.length === 1 && accountRooms[0].hostOnline) {
+              await attachAccountRoom(accountRooms[0].roomId, true);
+            }
+            return;
+          }
           pairAutoStatus.classList.add('hidden');
           showPairError(err.message || '登录已过期，请重新输入账号密码登录。');
           return;
         }
-        // Transient network hiccup: show Hub and keep reconnecting
         connectRoomsHubSse();
         showDevicesHub();
         return;
       }
     }
+
+    // Zero-click auto-enter for Open LAN Direct mode
+    if (serverTransport === 'lan' && !serverAuthCaps.authRequired) {
+      pairAutoStatus.textContent = '已发现局域网 ZeroG CLI，正在直连…';
+      pairAutoStatus.classList.remove('hidden');
+      const ok = await performKeyOrOpenLogin('', 'LAN Mobile');
+      if (ok && accountRooms.length === 1 && accountRooms[0].hostOnline) {
+        await attachAccountRoom(accountRooms[0].roomId, true);
+      }
+      return;
+    }
+
     pairAutoStatus.classList.add('hidden');
   }
 

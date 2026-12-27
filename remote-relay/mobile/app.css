@@ -1,20 +1,31 @@
 :root {
-  --bg: #0d1117;
-  --bg-elev: #161b22;
-  --bg-card: #1c222b;
-  --border: #2c3543;
-  --fg: #e6edf3;
-  --muted: #8b949e;
-  --accent: #38bdf8;
-  --accent-strong: #6366f1;
-  --green: #34d399;
-  --amber: #f59e0b;
-  --red: #f87171;
-  --user-bg: #1b283b;
-  --user-border: #2d4567;
-  --code-bg: #0a0e14;
+  --bg: rgb(21, 21, 23);                 /* DSH #151517 base */
+  --bg-sidebar: rgb(27, 27, 28);         /* DSH #1b1b1c sidebar */
+  --bg-elev: rgb(35, 35, 36);            /* DSH #232324 layer-1 */
+  --bg-card: rgb(44, 44, 46);            /* DSH #2c2c2e layer-2 / input / modal */
+  --bg-layer3: rgb(53, 54, 56);          /* DSH #353638 layer-3 */
+  --border: rgba(255, 255, 255, 0.10);
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --hover: rgba(255, 255, 255, 0.07);
+  --active: rgba(255, 255, 255, 0.12);
+  --fg: rgb(249, 250, 251);
+  --fg-secondary: rgb(207, 211, 214);
+  --muted: rgb(173, 178, 184);
+  --caption: rgb(129, 133, 140);
+  --accent: rgb(122, 170, 255);          /* DSH calm cobalt */
+  --accent-strong: rgb(86, 134, 254);
+  --primary-fill: rgb(249, 250, 251);    /* DSH ink-inverted primary */
+  --primary-fg: rgb(15, 17, 21);
+  --green: rgb(78, 209, 126);
+  --amber: rgb(247, 173, 49);
+  --red: rgb(242, 90, 90);
+  --user-bg: rgb(44, 44, 46);            /* DSH UserMessageBubble */
+  --user-border: transparent;
+  --code-bg: rgb(27, 27, 28);
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-mono: "SF Mono", "JetBrains Mono", "Fira Code", Consolas, Menlo, "PingFang SC", "Microsoft YaHei";
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -2496,10 +2507,1019 @@ mark.find-hit.is-current {
   gap: 8px;
   padding: 9px 10px;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: var(--bg-card);
+  border: none;
+  background: transparent;
   color: var(--fg);
   font-size: 13px;
-  margin-bottom: 5px;
+  margin-bottom: 2px;
   cursor: pointer;
 }
+.mob-dir-item:hover, .mob-dir-item:active {
+  background: var(--hover);
+}
+
+/* =====================================================================
+   DSH Official WebUI Design System Layer (v1.5.2)
+   Calm obsidian surfaces · 0.5px hairlines · Slide-out Sidebar Drawer ·
+   Floating Capsule InputBar · Borderless Chat Prose · DisclosureRow
+   ===================================================================== */
+
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+button, input, select, textarea { font-family: inherit; }
+
+/* ─── DSH Login Surface ─── */
+.pair-view {
+  background: var(--bg);
+  padding: 24px 16px;
+}
+
+.pair-card {
+  background: var(--bg-card);
+  border: none;
+  border-radius: 24px;
+  padding: 24px 22px;
+  box-shadow: 0 0 0 0.5px var(--border-strong), 0 20px 60px rgba(0, 0, 0, 0.45);
+}
+
+.pair-brand h1 {
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.pair-sub {
+  color: var(--caption);
+  font-size: 12.5px;
+}
+
+.pair-status {
+  background: rgba(122, 170, 255, 0.12);
+  border: 0.5px solid rgba(122, 170, 255, 0.28);
+  color: var(--accent);
+}
+
+.text-input {
+  background: var(--bg-sidebar);
+  border: 0.5px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 11px 13px;
+  font-size: 14px;
+  color: var(--fg);
+  transition: border-color 120ms ease;
+}
+.text-input:focus { border-color: var(--accent); }
+
+.primary-btn {
+  background: var(--primary-fill);
+  color: var(--primary-fg);
+  border-radius: 12px;
+  font-weight: 600;
+  font-size: 14px;
+  padding: 11px 16px;
+  box-shadow: none;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.primary-btn:hover:not(:disabled) { background: rgb(235, 238, 242); }
+.primary-btn:disabled { opacity: 0.4; }
+
+.secondary-btn {
+  background: transparent;
+  border: none;
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  color: var(--fg);
+  border-radius: 12px;
+  font-size: 13px;
+  padding: 10px 14px;
+}
+.secondary-btn:hover, .secondary-btn:active { background: var(--hover); }
+
+.pair-transport-bar { margin-top: 12px; }
+
+/* ─── Transport Mode Pill (LAN Direct vs VPS Relay) ─── */
+.transport-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: none;
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 120ms ease;
+}
+.transport-pill:hover, .transport-pill:active { background: var(--bg-card); }
+.transport-pill.sm { height: 24px; padding: 0 8px; font-size: 11px; }
+.transport-pill .tp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.transport-pill.is-lan {
+  background: rgba(78, 209, 126, 0.12);
+  box-shadow: inset 0 0 0 0.5px rgba(78, 209, 126, 0.35);
+  color: var(--green);
+}
+.transport-pill.is-lan .tp-dot { background: var(--green); }
+
+/* ─── DSH All Devices Overview Hub ─── */
+.hub-view {
+  background: var(--bg);
+}
+
+.hub-topbar {
+  background: var(--bg);
+  border-bottom: 0.5px solid var(--border);
+  padding: calc(env(safe-area-inset-top, 0px) + 10px) 14px 10px;
+}
+
+.hub-title {
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.hub-sub {
+  font-size: 11.5px;
+  color: var(--caption);
+}
+
+.hub-scroll {
+  padding: 16px 14px calc(env(safe-area-inset-bottom, 0px) + 28px);
+}
+.hub-inner {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hub-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.hub-stat-card {
+  background: var(--bg-sidebar);
+  border: 0.5px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 10px;
+}
+.hub-stat-val { font-size: 20px; font-weight: 600; color: var(--fg); }
+.hub-stat-val.green { color: var(--green); }
+.hub-stat-val.accent { color: var(--accent); }
+.hub-stat-val.red { color: var(--red); }
+.hub-stat-label { font-size: 11.5px; color: var(--caption); margin-top: 2px; }
+
+.hub-filters {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.hub-filter-pill {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  box-shadow: inset 0 0 0 0.5px var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.hub-filter-pill.active {
+  background: var(--primary-fill);
+  color: var(--primary-fg);
+  box-shadow: none;
+}
+
+.device-card {
+  background: var(--bg-sidebar);
+  border: 0.5px solid var(--border);
+  border-radius: 16px;
+  padding: 14px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.device-card:hover, .device-card:active {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+.device-card.current {
+  border-color: rgba(122, 170, 255, 0.45);
+  background: var(--bg-elev);
+}
+.device-name { font-size: 14.5px; font-weight: 600; color: var(--fg); }
+.device-sub { font-size: 12px; color: var(--caption); margin-top: 3px; }
+.device-badge {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--fg-secondary);
+}
+.device-badge.cli { background: rgba(122, 170, 255, 0.14); color: var(--accent); }
+.device-badge.cur { background: rgba(78, 209, 126, 0.14); color: var(--green); }
+.metric-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--muted);
+}
+.metric-chip.live { background: rgba(122, 170, 255, 0.14); color: var(--accent); }
+.metric-chip.warn { background: rgba(242, 90, 90, 0.16); color: var(--red); }
+
+.preview-tab-row {
+  background: rgba(255, 255, 255, 0.03);
+  border: none;
+  border-radius: 9px;
+  padding: 7px 10px;
+}
+.preview-tab-row:hover { background: var(--hover); }
+
+/* ─── DSH AppFrame: Responsive Sidebar Drawer + Centered Conversation ─── */
+.dsh-frame {
+  position: relative;
+  height: 100dvh;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.dsh-drawer-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(4px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.24s var(--ease);
+}
+
+.dsh-frame.drawer-open .dsh-drawer-mask {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.dsh-sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 70;
+  width: min(292px, 84vw);
+  background: var(--bg-sidebar);
+  border-right: 0.5px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: calc(env(safe-area-inset-top, 0px) + 8px) 8px calc(env(safe-area-inset-bottom, 0px) + 10px);
+  transform: translateX(-100%);
+  transition: transform 0.24s var(--ease);
+  user-select: none;
+}
+
+.dsh-frame.drawer-open .dsh-sidebar {
+  transform: translateX(0);
+}
+
+@media (min-width: 900px) {
+  .dsh-drawer-mask, .dsh-drawer-only, .dsh-menu-btn {
+    display: none !important;
+  }
+  .dsh-sidebar {
+    position: relative;
+    width: 268px;
+    min-width: 268px;
+    transform: none !important;
+    z-index: 1;
+  }
+}
+
+.dsh-sidebar-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 4px 0 8px;
+}
+
+.dsh-sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.dsh-wordmark {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--fg);
+}
+
+.dsh-sidebar-new {
+  padding: 6px 2px 10px;
+}
+
+.dsh-new-session-btn {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: none;
+  background: var(--bg-elev);
+  box-shadow: inset 0 0 0 0.5px var(--border);
+  color: var(--fg);
+  font-size: 13.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.dsh-new-session-btn:hover, .dsh-new-session-btn:active { background: var(--bg-card); }
+
+.dsh-sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 2px 0 12px;
+}
+
+.dsh-nav-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dsh-nav-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--caption);
+}
+
+.dsh-nav-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dsh-mini-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.dsh-mini-btn:hover, .dsh-mini-btn:active { background: var(--hover); color: var(--fg); }
+
+.dsh-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dsh-nav-row {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+.dsh-nav-row:hover, .dsh-nav-row:active { background: var(--hover); color: var(--fg); }
+.dsh-nav-row.active { background: var(--active); color: var(--fg); font-weight: 500; }
+.dsh-nav-row.offline { opacity: 0.5; }
+
+.dsh-nav-icon { flex-shrink: 0; font-size: 13px; }
+.dsh-nav-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-nav-place {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.dsh-nav-host {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dsh-nav-dir {
+  flex: 1 1 0;
+  min-width: 3em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--caption);
+  font-size: 12px;
+}
+.dsh-nav-dir::before { content: ' · '; padding: 0 2px; }
+.dsh-nav-chev { color: var(--caption); font-size: 14px; }
+.dsh-nav-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.dsh-nav-badge.live { background: rgba(122, 170, 255, 0.16); color: var(--accent); }
+.dsh-nav-badge.alert { background: rgba(242, 90, 90, 0.2); color: var(--red); font-weight: 600; }
+
+.dsh-sidebar-foot {
+  border-top: 0.5px solid var(--border);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dsh-foot-row {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+}
+.dsh-foot-row:hover, .dsh-foot-row:active { background: var(--hover); color: var(--fg); }
+
+/* ─── DSH Center Column & Single Minimal Topbar ─── */
+.dsh-center {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--bg);
+}
+
+.dsh-topbar {
+  background: var(--bg);
+  border-bottom: 0.5px solid var(--border-subtle);
+  padding: calc(env(safe-area-inset-top, 0px) + 6px) 10px 6px;
+  min-height: 50px;
+  gap: 4px;
+}
+
+.icon-btn {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease;
+}
+.icon-btn:hover, .icon-btn:active { background: var(--hover); color: var(--fg); }
+
+.tab-switcher-btn {
+  padding: 4px 6px;
+  border-radius: 10px;
+  border: none;
+  background: transparent;
+  gap: 5px;
+}
+.tab-switcher-btn:hover, .tab-switcher-btn:active { background: var(--hover); }
+
+.tab-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.header-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.tab-sub-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-top: 1px;
+}
+.conn-dot.mini { width: 6px; height: 6px; }
+.instance-name {
+  font-size: 11.5px;
+  color: var(--caption);
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.instance-type-badge {
+  font-size: 9.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+}
+.header-sub {
+  font-size: 11px;
+  color: var(--caption);
+}
+
+.ws-chip-btn {
+  height: 28px;
+  max-width: 106px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  gap: 4px;
+}
+.ws-chip-btn:hover, .ws-chip-btn:active { background: var(--hover); color: var(--fg); }
+
+/* ─── DSH Centered Chat Stream & Borderless Messages ─── */
+.stream-scroll {
+  padding: 16px 14px 20px;
+  background: var(--bg);
+}
+
+.dsh-chat-column {
+  width: 100%;
+  max-width: 740px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+/* DSH HeroShell Empty State */
+.dsh-hero {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 16px;
+  text-align: center;
+}
+.dsh-hero .empty-title {
+  font-size: 22px;
+  font-weight: 500;
+  color: var(--fg);
+  letter-spacing: -0.01em;
+}
+.dsh-hero .empty-sub {
+  font-size: 13px;
+  color: var(--caption);
+}
+.dsh-hero-ws-btn {
+  margin-top: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: none;
+  background: var(--bg-elev);
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.dsh-hero-ws-btn:hover, .dsh-hero-ws-btn:active { background: var(--bg-card); color: var(--fg); }
+
+.messages-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* DSH UserMessageBubble: calm rounded pill, zero heavy blue border */
+.msg-user {
+  align-self: flex-end;
+  max-width: 88%;
+  background: var(--user-bg);
+  border: none;
+  border-radius: 20px;
+  padding: 10px 16px;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--fg);
+  box-shadow: none;
+}
+
+/* DSH Assistant response: clean borderless prose directly on canvas */
+.msg-assistant {
+  align-self: stretch;
+  max-width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 2px 2px;
+  font-size: 14.5px;
+  line-height: 1.68;
+  color: var(--fg);
+  box-shadow: none;
+}
+
+.msg-assistant pre {
+  background: var(--bg-sidebar);
+  border: 0.5px solid var(--border);
+  border-radius: 12px;
+}
+
+.msg-assistant code {
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+}
+
+/* DSH DisclosureRow & ReasoningRow: minimal inline rows instead of chunky cards */
+.thought-card, .tool-card {
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  padding: 0;
+  margin: 0;
+  box-shadow: none;
+}
+
+.thought-card > summary, .tool-card > summary {
+  padding: 4px 4px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+  background: transparent;
+  transition: background 100ms ease, color 100ms ease;
+}
+.thought-card > summary:hover, .tool-card > summary:hover {
+  background: var(--hover);
+  color: var(--fg-secondary);
+}
+
+.thought-body, .tool-body {
+  margin-left: 10px;
+  padding: 6px 0 6px 12px;
+  border-left: 1.5px solid var(--border);
+  border-top: none;
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.tool-output-box {
+  background: var(--bg-sidebar);
+  border: 0.5px solid var(--border-subtle);
+  border-radius: 10px;
+  color: var(--fg-secondary);
+}
+
+.inline-diff {
+  background: var(--bg-sidebar);
+  border: 0.5px solid var(--border);
+  border-radius: 10px;
+}
+.diff-line-add { background: rgb(31, 49, 36); color: #bbf7d0; }
+.diff-line-del { background: rgb(60, 31, 27); color: #fecaca; }
+
+.working-row {
+  background: transparent;
+  border: none;
+  padding: 8px 4px;
+  color: var(--accent);
+  font-size: 12.5px;
+}
+
+/* ─── DSH Floating Capsule Composer (InputBar.module.css) ─── */
+.dsh-composer-wrap {
+  flex: 0 0 auto;
+  background: linear-gradient(to top, var(--bg) 78%, transparent);
+  border-top: none;
+  padding: 4px 12px calc(env(safe-area-inset-bottom, 0px) + 6px);
+}
+
+.dsh-composer-inner {
+  position: relative;
+  width: 100%;
+  max-width: 740px;
+  margin: 0 auto;
+}
+
+.dsh-composer-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 10px 8px;
+  border-radius: 22px;
+  background: var(--bg-card);
+  box-shadow: 0 0 0 0.5px var(--border-strong), 0 4px 20px rgba(0, 0, 0, 0.26);
+}
+
+.dsh-composer-input-wrap {
+  padding: 0 6px;
+}
+
+.dsh-composer-card .prompt-input {
+  width: 100%;
+  min-height: 28px;
+  max-height: 150px;
+  padding: 2px 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 15px;
+  line-height: 1.5;
+  caret-color: var(--accent);
+  resize: none;
+  outline: none;
+}
+.dsh-composer-card .prompt-input::placeholder { color: var(--caption); }
+
+.dsh-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dsh-toolbar-left, .dsh-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.dsh-composer-card .attach-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+}
+.dsh-composer-card .attach-btn:hover, .dsh-composer-card .attach-btn:active {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.dsh-composer-card .meta-pill {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  max-width: 145px;
+}
+.dsh-composer-card .meta-pill:hover, .dsh-composer-card .meta-pill:active {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--fg);
+}
+.dsh-composer-card .model-pill { max-width: 155px; }
+
+/* DSH Crisp Circular Inverted Send Button */
+.dsh-composer-card .send-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: none;
+  background: var(--primary-fill);
+  color: var(--primary-fg);
+  box-shadow: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.dsh-composer-card .send-btn.stop-mode {
+  background: rgba(242, 90, 90, 0.2);
+  color: var(--red);
+  box-shadow: inset 0 0 0 1px rgba(242, 90, 90, 0.45);
+}
+.dsh-composer-card .send-btn.steer-mode {
+  background: var(--accent);
+  color: var(--primary-fg);
+}
+
+.dsh-composer-dock {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding-top: 5px;
+  min-height: 20px;
+}
+
+.dock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--caption);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  padding: 2px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.dock-pill:hover { background: var(--hover); color: var(--fg-secondary); }
+
+/* ─── DSH Bottom Sheet / Modal Surface ─── */
+.sheet-backdrop {
+  background: rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(4px);
+}
+
+.sheet-modal {
+  background: var(--bg-card);
+  border-top: 0.5px solid var(--border-strong);
+  border-radius: 24px 24px 0 0;
+  box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.48);
+}
+
+@media (min-width: 720px) {
+  .sheet-modal {
+    left: 50%;
+    right: auto;
+    bottom: auto;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: min(520px, calc(100vw - 32px));
+    max-height: min(80dvh, 680px);
+    border-radius: 24px;
+    border: 0.5px solid var(--border-strong);
+  }
+  .sheet-handle { display: none; }
+}
+
+.sheet-header {
+  border-bottom: 0.5px solid var(--border);
+  padding: 14px 18px 12px;
+}
+.sheet-title { font-size: 15.5px; font-weight: 500; color: var(--fg); }
+
+.list-item {
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.list-item:hover, .list-item:active { background: var(--hover); }
+.list-item.active {
+  background: var(--active);
+  border: none;
+}
+
+.dash-card {
+  background: var(--bg-elev);
+  border: 0.5px solid var(--border);
+  border-radius: 14px;
+}
+
+.tool-tile {
+  background: var(--bg-elev);
+  border: 0.5px solid var(--border);
+  border-radius: 14px;
+}
+.tool-tile:hover, .tool-tile:active { background: var(--bg-layer3); }
+
+.tp-seg-row {
+  background: var(--bg-sidebar);
+  border: none;
+  border-radius: 12px;
+  padding: 3px;
+}
+.tp-seg-btn {
+  border-radius: 9px;
+  color: var(--muted);
+}
+.tp-seg-btn.active {
+  background: var(--bg-layer3);
+  color: var(--fg);
+}
+
+/* ─── Dual-Mode Transport Switcher Sheet Cards ─── */
+.transport-card {
+  background: var(--bg-elev);
+  border: 0.5px solid var(--border);
+  border-radius: 14px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.transport-card.active {
+  border-color: rgba(122, 170, 255, 0.5);
+}
+.transport-card.active-lan {
+  border-color: rgba(78, 209, 126, 0.5);
+}
+.transport-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.transport-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.transport-mode-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.transport-mode-btn {
+  height: 34px;
+  border-radius: 10px;
+  border: none;
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  background: var(--bg-sidebar);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.transport-mode-btn.active {
+  background: var(--primary-fill);
+  color: var(--primary-fg);
+  box-shadow: none;
+}
+
+.toast {
+  background: rgb(67, 69, 74);
+  border: 0.5px solid var(--border-strong);
+  color: #fff;
+  border-radius: 12px;
+}
+
+.scroll-bottom-btn {
+  background: var(--bg-card);
+  border: 0.5px solid var(--border-strong);
+  color: var(--fg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+}
+

@@ -24,7 +24,7 @@ import { createMcpGateway } from './mcpGateway.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.5.1';
+const RELAY_VERSION = '1.5.2';
 
 // ─── Configuration Loading ───
 function loadJsonIfExists(filePath) {
@@ -319,6 +319,18 @@ function canAccountAccessRoom(room, verified) {
   return room.owner === verified.ownerScope;
 }
 
+function sanitizeLanUrls(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    const s = String(item || '').trim().slice(0, 120);
+    if (!/^https?:\/\/[a-zA-Z0-9.\-:\[\]]+$/.test(s)) continue;
+    if (!out.includes(s)) out.push(s);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 function serializeRoomForClient(r) {
   return {
     roomId: r.roomId,
@@ -327,6 +339,7 @@ function serializeRoomForClient(r) {
     cwd: r.cwd || '',
     hostname: r.hostname || '',
     hostType: r.hostType || 'vscode',
+    lanUrls: Array.isArray(r.lanUrls) ? r.lanUrls : [],
     readOnly: Boolean(r.readOnly),
     hostOnline: Boolean(r.hostRes && !r.hostRes.writableEnded),
     hostConnectedAt: r.hostConnectedAt || 0,
@@ -721,6 +734,7 @@ async function handleRequest(req, res) {
       sendJson(res, 200, {
         ok: true,
         service: 'zerog-remote-relay',
+        transport: 'vps',
         version: RELAY_VERSION,
         authRequired: policy.authRequired,
         supportsKey: policy.supportsKey,
@@ -762,6 +776,7 @@ async function handleRequest(req, res) {
       const cwd = String(body.cwd || '').trim().slice(0, 260);
       const hostname = String(body.hostname || '').trim().slice(0, 80);
       const hostType = body.hostType === 'cli' ? 'cli' : 'vscode';
+      const lanUrls = sanitizeLanUrls(body.lanUrls);
       const readOnly = Boolean(body.readOnly);
       const hostSecret = String(body.hostSecret || '').trim();
       const hostSecretHash = hostSecret ? sha256Hex(hostSecret) : '';
@@ -783,6 +798,7 @@ async function handleRequest(req, res) {
           room.cwd = cwd;
           room.hostname = hostname;
           room.hostType = hostType;
+          if (lanUrls.length) room.lanUrls = lanUrls;
           room.authKind = authRes.authKind || room.authKind || 'user';
           room.readOnly = readOnly;
           room.hostConnectedAt = Date.now();
@@ -813,6 +829,7 @@ async function handleRequest(req, res) {
           cwd,
           hostname,
           hostType,
+          lanUrls,
           readOnly,
           tabsCount: 0,
           streamingCount: 0,
@@ -951,6 +968,13 @@ async function handleRequest(req, res) {
       if (typeof body.cwd === 'string' && body.cwd.trim() !== room.cwd) {
         room.cwd = body.cwd.trim().slice(0, 260);
         hubMetaChanged = true;
+      }
+      if (Array.isArray(body.lanUrls)) {
+        const nextLan = sanitizeLanUrls(body.lanUrls);
+        if (JSON.stringify(nextLan) !== JSON.stringify(room.lanUrls || [])) {
+          room.lanUrls = nextLan;
+          hubMetaChanged = true;
+        }
       }
 
       const targetClientId = String(body.targetClientId || '').trim();
