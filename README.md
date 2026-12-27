@@ -18,20 +18,20 @@
 |---|---|---|
 | `dist/zerog-code-0.8.1.vsix` | ZeroG Code VS Code / Cursor 插件安装包（`orinpl.zerog-code`，内置独立 CLI、零跳转局域网手机直连与薄壳共享后台模式） | `0.8.1` |
 | `dist/zerog-code-chrome-extension-2.8.4.zip` | ZeroG Code — Gemini Web Bridge（Chrome MV3 浏览器拓展压缩包） | `2.8.4` |
-| `dist/zerog-remote-1.1.0.apk` | ZeroG Remote Android 手机远程控制客户端（支持自动优先局域网直连、UDP `:18769` 自动发现与 VPS 中转无缝切换） | `1.1.0` |
-| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 多机路由网关（`server.mjs` v1.5.2、DSH 风格 Mobile PWA、局域网/VPS 双通道切换、工作区切换与目录浏览、`mcpGateway.mjs` 多机路由） | `1.5.2` |
+| `dist/zerog-remote-1.1.1.apk` | ZeroG Remote Android 手机远程控制客户端（支持多服务器历史缓存、外出自动切回 VPS、UDP `:18769` 自动发现与局域网/VPS 一键切换） | `1.1.1` |
+| `remote-relay/` | 零依赖自建 VPS 远程中继与 Native Web MCP 多机路由网关（`server.mjs` v1.5.6、DSH 风格 Mobile PWA、局域网/VPS 双通道与多服务器历史缓存、工作区切换与目录浏览、`mcpGateway.mjs` 多机路由） | `1.5.6` |
 | `web-bridge/` | 本地 Web Bridge 守护进程（`127.0.0.1:18765`）、`harness/` 25 工具原生 MCP 多机路由/编排/补丁/文档解析/安全快照模块、MCP 服务及解压版 Chrome 拓展 | `2.8.4` |
 | `skills/zerog-code-deploy/` | 全栈部署、`-UpdateOnly` 升级与 `-ConfigureHermes` 调优 Skill（Windows：`deploy.ps1`；macOS / Linux：`deploy.sh`） | `0.8.1` |
-| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与多机路由校验 Skill（VPS Relay v1.5.2 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.8.1` |
+| `skills/zerog-code-webmcp-deploy/` | **Native Web MCP** 部署与多机路由校验 Skill（VPS Relay v1.5.6 + HTTPS + 反向隧道 + Gemini 任务模式 Custom App 绑定，含跨平台 `scripts/webmcp_setup.mjs`） | `0.8.1` |
 | `release.json` | 发布元数据与 SHA-256 校验值 | `0.8.1` |
 
 ---
 
 ## 核心特性
 
-- **DSH 风格极简工作台 WebUI & 手机端局域网直连 / VPS 中转双通道（`v0.8.1` · Relay `v1.5.2` · APK `v1.1.0`）**：
-  - **CLI 内置零跳转局域网手机中继（`:18768/mobile`）**：每台运行 `zerog` 的电脑自带手机端 PWA 与完整客户端协议，同 Wi-Fi 下手机免密直连零延迟，并自动透明代理局域网内其他 ZeroG 节点；手机端一键在「⚡ 局域网直连」与「☁ VPS 中转」间无缝切换。
-  - **ZeroG Remote Android `v1.1.0`**：内置 UDP `:18769` 局域网自动发现与「⚡ 自动优先局域网（回家自动直连、外出自动切 VPS）/ 📡 仅局域网 / ☁ 仅 VPS」三模智能连接管理器。
+- **DSH 风格极简工作台 WebUI & 手机端局域网直连 / VPS 中转双通道（`v0.8.1` · Relay `v1.5.6` · APK `v1.1.1`）**：
+  - **CLI 内置零跳转局域网手机中继（`:18768/mobile`）& 持久服务器缓存**：每台运行 `zerog` 的电脑自带手机端 PWA 与完整客户端协议，同 Wi-Fi 下手机免密直连零延迟并自动透明代理局域网内其他 ZeroG 节点；Web 端与本地 CLI 持久缓存所有连接过的 VPS / 局域网服务器，一键切换且 CLI 会话原生执行 `/compact`。
+  - **ZeroG Remote Android `v1.1.1`**：内置 UDP `:18769` 局域网自动发现、多服务器本地持久化缓存（离线页与连接管理均可一键切回 VPS）、以及「⚡ 自动优先局域网（回家自动直连、外出自动切回 VPS）/ 📡 仅局域网 / ☁ 仅 VPS」三模智能连接管理器。
   - **DSH 暗色视觉与交互重构**：采用 DSH 沉稳暗色表面层级（`#151517` / `#1b1b1c` / `#2c2c2e`、`0.5px` 发丝描边、高对比反色主按钮）、侧滑导航抽屉（宽屏自动常驻）、单行精简顶栏、右对齐胶囊用户气泡、无边框流式正文、极简思考/工具折叠行与悬浮胶囊输入框，全面统一手机端与桌面端视觉体验。
 
 - **独立 ZeroG Code CLI、局域网多机互联、VS Code 单后台薄壳与手机端 All-Devices 大厅（`v0.8.0` / Relay `v1.5.1`）**：

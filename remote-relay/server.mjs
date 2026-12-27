@@ -24,7 +24,7 @@ import { createMcpGateway } from './mcpGateway.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.5.5';
+const RELAY_VERSION = '1.5.6';
 
 // ─── Configuration Loading ───
 function loadJsonIfExists(filePath) {

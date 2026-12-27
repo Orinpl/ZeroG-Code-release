@@ -2,6 +2,7 @@
   const STORAGE_KEY = 'zerog_remote_session_v1';
   const ACCOUNT_STORAGE_KEY = 'zerog_remote_account_v1';
   const ENDPOINTS_STORAGE_KEY = 'zerog_remote_endpoints_v1';
+  const SERVER_HISTORY_KEY = 'zerog_remote_server_history_v2';
   const POST_REPLY_STALL_MS = 15000;
   const NET_RESTRICTED_CODES = new Set(['CN', 'HK', 'MO', 'RU', 'BY', 'IR', 'KP', 'SY', 'CU']);
   const LOCAL_TOOL_NAMES = new Set([
@@ -272,7 +273,7 @@
     { name: '/storage', desc: '管理本地 agy 对话磁盘存储' },
     { name: '/sync', desc: '把本地 CLI 轮次同步到网页会话' },
     { name: '/pull', desc: '从 Gemini 网页拉取历史对话' },
-    { name: '/compact', desc: '压缩上下文并切入全新网页窗口' },
+    { name: '/compact', desc: '压缩当前 CLI 会话上下文（agy /compact）' },
     { name: '/restart-bridge', desc: '重启电脑端本地 Web Bridge' },
     { name: '/fork', desc: '从当前对话分支出新标签页' },
     { name: '/rewind', desc: '非破坏性回滚到上一轮提问' },
@@ -871,6 +872,7 @@
     if (!account?.accountToken) return [];
     try {
       const res = await apiGet('/api/client/account-rooms', account.accountToken);
+      if (res.configuredVpsUrl) noteConfiguredVpsUrl(res.configuredVpsUrl);
       if (Array.isArray(res.rooms)) {
         accountRooms = res.rooms;
         renderDevicesHub();
@@ -941,20 +943,116 @@
     }
   }
 
+  function loadServerHistory() {
+    let list = [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem(SERVER_HISTORY_KEY) || '[]');
+      if (Array.isArray(parsed)) list = parsed.filter((x) => x && typeof x.url === 'string' && x.url);
+    } catch (_) {}
+
+    const legacy = loadSavedEndpoints();
+    const byUrl = new Map();
+    const put = (item) => {
+      const norm = normalizeHttpUrl(item?.url || '', item?.transport === 'lan' ? '18768' : '');
+      if (!norm) return;
+      const prev = byUrl.get(norm);
+      const transport = item?.transport === 'lan' ? 'lan' : 'vps';
+      const label = String(item?.label || '').trim() || norm.replace(/^https?:\/\//, '');
+      const lastUsedAt = Number(item?.lastUsedAt || 0);
+      if (!prev) {
+        byUrl.set(norm, { url: norm, transport, label, lastUsedAt });
+      } else {
+        if (lastUsedAt > prev.lastUsedAt) prev.lastUsedAt = lastUsedAt;
+        if (label && prev.label === norm.replace(/^https?:\/\//, '')) prev.label = label;
+      }
+    };
+
+    for (const it of list) put(it);
+    if (legacy.vpsUrl) put({ url: legacy.vpsUrl, transport: 'vps', label: 'VPS 中继', lastUsedAt: 1 });
+    for (const u of legacy.lanUrls || []) put({ url: u, transport: 'lan', label: u.replace(/^https?:\/\//, ''), lastUsedAt: 1 });
+
+    // Merge Android native persistent server cache when running inside ZeroG Remote APK v1.1.1+
+    if (nativeBridge && typeof nativeBridge.getServerHistory === 'function') {
+      try {
+        const nativeList = JSON.parse(nativeBridge.getServerHistory() || '[]');
+        if (Array.isArray(nativeList)) {
+          for (const it of nativeList) put(it);
+        }
+      } catch (_) {}
+    }
+
+    return [...byUrl.values()].sort((a, b) => (b.lastUsedAt || 0) - (a.lastUsedAt || 0)).slice(0, 12);
+  }
+
+  function saveServerHistory(list) {
+    const clean = (Array.isArray(list) ? list : []).slice(0, 12);
+    try { localStorage.setItem(SERVER_HISTORY_KEY, JSON.stringify(clean)); } catch (_) {}
+    return clean;
+  }
+
+  function recordServerHistory({ url, transport, label = '', touch = true }) {
+    const isLan = transport === 'lan';
+    const norm = normalizeHttpUrl(url, isLan ? '18768' : '');
+    if (!norm) return;
+    const list = loadServerHistory();
+    const idx = list.findIndex((x) => x.url === norm);
+    const nextLabel = String(label || '').trim() || (idx >= 0 ? list[idx].label : '') || (isLan ? norm.replace(/^https?:\/\//, '') : 'VPS 中继');
+    const nextTs = touch ? Date.now() : (idx >= 0 ? list[idx].lastUsedAt : 1);
+    const entry = { url: norm, transport: isLan ? 'lan' : 'vps', label: nextLabel, lastUsedAt: nextTs };
+    if (idx >= 0) list.splice(idx, 1);
+    list.unshift(entry);
+    list.sort((a, b) => (b.lastUsedAt || 0) - (a.lastUsedAt || 0));
+    saveServerHistory(list);
+
+    const legacy = loadSavedEndpoints();
+    if (isLan) {
+      saveSavedEndpoints({ lanUrls: [norm, ...legacy.lanUrls] });
+      try { nativeBridge?.reportLanCandidates?.(JSON.stringify([norm])); } catch (_) {}
+    } else {
+      saveSavedEndpoints({ vpsUrl: norm });
+      try { nativeBridge?.reportVpsCandidate?.(norm, nextLabel); } catch (_) {}
+    }
+  }
+
+  function removeServerHistory(rawUrl) {
+    const norm = normalizeHttpUrl(rawUrl) || String(rawUrl || '').trim().replace(/\/+$/, '');
+    const list = loadServerHistory().filter((x) => x.url !== norm);
+    saveServerHistory(list);
+    const legacy = loadSavedEndpoints();
+    saveSavedEndpoints({
+      vpsUrl: legacy.vpsUrl === norm ? '' : legacy.vpsUrl,
+      lanUrls: (legacy.lanUrls || []).filter((u) => u !== norm),
+    });
+    try { nativeBridge?.removeCachedServer?.(norm); } catch (_) {}
+  }
+
   function consumeUrlHandoffParams() {
     const rawHash = String(window.location.hash || '').replace(/^#/, '');
-    if (!rawHash || (!rawHash.includes('vps=') && !rawHash.includes('lan='))) return;
+    if (!rawHash || (!rawHash.includes('vps=') && !rawHash.includes('lan=') && !rawHash.includes('hist='))) return;
     const params = new URLSearchParams(rawHash);
     const vps = normalizeHttpUrl(params.get('vps') || '');
     const lan = normalizeHttpUrl(params.get('lan') || '', '18768');
-    const cur = loadSavedEndpoints();
-    const patch = {};
-    if (vps) patch.vpsUrl = vps;
-    if (lan) patch.lanUrls = [lan, ...cur.lanUrls];
-    if (Object.keys(patch).length) saveSavedEndpoints(patch);
+    if (vps) recordServerHistory({ url: vps, transport: 'vps', label: 'VPS 中继', touch: false });
+    if (lan) recordServerHistory({ url: lan, transport: 'lan', touch: false });
+    const histRaw = params.get('hist') || '';
+    if (histRaw) {
+      for (const token of histRaw.split(',')) {
+        const sep = token.indexOf('|');
+        if (sep <= 0) continue;
+        const kind = token.slice(0, sep) === 'l' ? 'lan' : 'vps';
+        const u = token.slice(sep + 1);
+        if (u) recordServerHistory({ url: u, transport: kind, touch: false });
+      }
+    }
     try {
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     } catch (_) {}
+  }
+
+  function noteConfiguredVpsUrl(vpsUrl) {
+    const norm = normalizeHttpUrl(vpsUrl || '');
+    if (!norm) return;
+    recordServerHistory({ url: norm, transport: 'vps', label: 'VPS 中继', touch: false });
   }
 
   function reportDiscoveredLanCandidates() {
@@ -1250,30 +1348,40 @@
     }
   }
 
-  function navigateToEndpoint(rawUrl, targetIsLan) {
+  function navigateToEndpoint(rawUrl, targetIsLan, label = '') {
     const clean = normalizeHttpUrl(rawUrl, targetIsLan ? '18768' : '');
     if (!clean) {
       showToast('请输入有效的服务器地址');
       return;
     }
-    const saved = loadSavedEndpoints();
+    recordServerHistory({
+      url: window.location.origin,
+      transport: serverTransport,
+      label: serverTransport === 'lan' ? (session?.deviceName || window.location.host) : 'VPS 中继',
+      touch: false,
+    });
+    recordServerHistory({ url: clean, transport: targetIsLan ? 'lan' : 'vps', label, touch: true });
+
+    const history = loadServerHistory();
+    const vpsEntry = history.find((x) => x.transport === 'vps');
+    const lanEntry = history.find((x) => x.transport === 'lan');
+    const handoff = new URLSearchParams();
+    if (vpsEntry?.url) handoff.set('vps', vpsEntry.url);
+    if (lanEntry?.url) handoff.set('lan', lanEntry.url);
+    const compactHist = history.slice(0, 6).map((x) => `${x.transport === 'lan' ? 'l' : 'v'}|${x.url}`).join(',');
+    if (compactHist) handoff.set('hist', compactHist);
+    const hash = handoff.toString() ? `#${handoff.toString()}` : '';
+
     if (targetIsLan) {
-      saveSavedEndpoints({ lanUrls: [clean, ...saved.lanUrls] });
-      const vpsHint = serverTransport === 'vps' ? window.location.origin : saved.vpsUrl;
-      const hash = vpsHint ? `#vps=${encodeURIComponent(vpsHint)}` : '';
       const targetUrl = `${clean}/mobile${hash}`;
       if (nativeBridge && typeof nativeBridge.connectLanUrl === 'function') {
         try { nativeBridge.connectLanUrl(clean); return; } catch (_) {}
       }
-      // Compatibility with ZeroG Remote Android APK v1.0.0: openPairingUrl loads inside WebView instead of external browser!
       if (nativeBridge && typeof nativeBridge.openPairingUrl === 'function') {
         try { nativeBridge.openPairingUrl(targetUrl); return; } catch (_) {}
       }
       window.location.href = targetUrl;
     } else {
-      saveSavedEndpoints({ vpsUrl: clean });
-      const lanHint = serverTransport === 'lan' ? window.location.origin : (saved.lanUrls[0] || '');
-      const hash = lanHint ? `#lan=${encodeURIComponent(lanHint)}` : '';
       const targetUrl = `${clean}/${hash}`;
       if (nativeBridge && typeof nativeBridge.connectVpsUrl === 'function') {
         try { nativeBridge.connectVpsUrl(clean); return; } catch (_) {}
@@ -1287,14 +1395,13 @@
 
   function renderTransportSheet() {
     openSheet('transport', '📡 连接通道（局域网 / VPS 中转）');
-    const saved = loadSavedEndpoints();
+    const history = loadServerHistory();
     const isLan = serverTransport === 'lan';
     let nativeInfo = null;
     if (nativeBridge?.getConnectionInfo) {
       try { nativeInfo = JSON.parse(nativeBridge.getConnectionInfo() || 'null'); } catch (_) {}
     }
 
-    // Collect known LAN endpoints from online rooms + saved endpoints (prefer real 192.168/10 LAN IPs over virtual 172.x adapters)
     const lanItems = [];
     const seenLan = new Set();
     for (const r of accountRooms || []) {
@@ -1309,17 +1416,11 @@
         }
       }
     }
-    for (const u of saved.lanUrls || []) {
-      const norm = normalizeHttpUrl(u, '18768');
-      if (norm && !seenLan.has(norm)) {
-        if (lanItems.length && /^https?:\/\/172\.(1[6-9]|2\d|3[0-1])\./.test(norm)) continue;
-        seenLan.add(norm);
-        lanItems.push({ url: norm, label: norm.replace(/^https?:\/\//, ''), online: false });
-      }
-    }
 
-    const vpsVal = (nativeInfo?.vpsUrl || (!isLan ? window.location.origin : saved.vpsUrl) || '');
-    const lanVal = (nativeInfo?.lanUrl || (isLan ? window.location.origin : (lanItems[0]?.url || '')) || '');
+    const firstVps = history.find((x) => x.transport === 'vps')?.url || '';
+    const firstLan = history.find((x) => x.transport === 'lan')?.url || '';
+    const vpsVal = (nativeInfo?.vpsUrl || (!isLan ? window.location.origin : firstVps) || '');
+    const lanVal = (nativeInfo?.lanUrl || (isLan ? window.location.origin : (lanItems[0]?.url || firstLan)) || '');
 
     let nativeModeHtml = '';
     if (nativeBridge && typeof nativeBridge.switchMode === 'function') {
@@ -1338,11 +1439,43 @@
         </div>`;
     }
 
+    const cachedHtml = history.length
+      ? `
+        <div class="transport-card">
+          <div class="transport-card-head">
+            <span class="transport-card-title">🕘 已缓存的连接服务器（${history.length}）</span>
+          </div>
+          ${history
+            .map((h) => {
+              const isCur = window.location.origin === h.url;
+              const isItemLan = h.transport === 'lan';
+              const tag = isItemLan
+                ? '<span class="device-badge cur" style="margin-left:4px">⚡ 局域网</span>'
+                : '<span class="device-badge cli" style="margin-left:4px">☁ VPS</span>';
+              return `
+                <div class="mob-ws-row ${isCur ? 'active' : ''}" style="margin-bottom:5px;padding:8px 10px">
+                  <div class="mob-ws-main" data-switch-server="${escHtml(h.url)}" data-switch-transport="${isItemLan ? 'lan' : 'vps'}" data-switch-label="${escHtml(h.label)}">
+                    <div class="mob-ws-name">
+                      <span>${escHtml(h.label || h.url.replace(/^https?:\/\//, ''))}</span>
+                      ${tag}
+                    </div>
+                    <div class="mob-ws-path">${escHtml(h.url)}</div>
+                  </div>
+                  <div class="mob-ws-acts">
+                    ${isCur ? '<span style="font-size:11.5px;color:var(--green);padding:0 4px">当前</span>' : `<button type="button" class="mob-ws-btn" data-switch-server="${escHtml(h.url)}" data-switch-transport="${isItemLan ? 'lan' : 'vps'}" data-switch-label="${escHtml(h.label)}">连接</button>`}
+                    ${!isCur ? `<button type="button" class="mob-ws-btn" data-del-cached-server="${escHtml(h.url)}" title="从缓存移除">✕</button>` : ''}
+                  </div>
+                </div>`;
+            })
+            .join('')}
+        </div>`
+      : '';
+
     const lanListHtml = lanItems.length
       ? lanItems
           .map(
             (it) => `
-          <button type="button" class="list-item ${isLan && window.location.origin === it.url ? 'active' : ''}" data-switch-lan="${escHtml(it.url)}">
+          <button type="button" class="list-item ${isLan && window.location.origin === it.url ? 'active' : ''}" data-switch-lan="${escHtml(it.url)}" data-switch-label="${escHtml(it.label)}">
             <div class="list-main">
               <div class="list-title">⚡ ${escHtml(it.label)}</div>
               <div class="list-sub">${escHtml(it.url)}</div>
@@ -1351,7 +1484,7 @@
           </button>`
           )
           .join('')
-      : '<div style="font-size:12px;color:var(--caption);padding:4px 2px">暂无已记录的局域网节点，可在下方手动输入电脑局域网 IP:18768</div>';
+      : '<div style="font-size:12px;color:var(--caption);padding:4px 2px">可在下方输入电脑局域网 IP:18768 直连，连接后会自动存入上方缓存</div>';
 
     sheetBody.innerHTML = `
       <div class="dash-card" style="margin-bottom:10px">
@@ -1363,6 +1496,7 @@
       </div>
 
       ${nativeModeHtml}
+      ${cachedHtml}
 
       <div class="transport-card ${isLan ? 'active-lan' : ''}">
         <div class="transport-card-head">
@@ -1394,7 +1528,7 @@
     sheetBody.querySelector('#switchVpsForm')?.addEventListener('submit', (ev) => {
       ev.preventDefault();
       const val = sheetBody.querySelector('#switchVpsInput')?.value.trim();
-      if (val) navigateToEndpoint(val, false);
+      if (val) navigateToEndpoint(val, false, 'VPS 中继');
     });
   }
 
@@ -1588,6 +1722,7 @@
         accessKey: accessKey || undefined,
         label: label || undefined,
       });
+      if (res.configuredVpsUrl) noteConfiguredVpsUrl(res.configuredVpsUrl);
       saveAccount({
         username: res.username || 'ZeroG User',
         accountToken: res.accountToken,
@@ -3299,6 +3434,26 @@
     showToast(`正在切换到 ${picked.name || picked.value}…`);
   }
 
+  async function triggerCompactCommand(arg = '') {
+    const t = getCurrentTab();
+    if (t?.useWebBrain) {
+      showToast('Gemini 网页任务模式无需手动压缩上下文；如需开启新任务请发送 /new', 3800);
+      return;
+    }
+    const cleanFocus = String(arg || '').replace(/--(now|eager|ai|local)/gi, '').trim();
+    const baseCmd = t?.cliBackend === 'hermes' ? '/compress' : '/compact';
+    const text = cleanFocus ? `${baseCmd} ${cleanFocus}` : baseCmd;
+    await sendCommand({
+      type: 'sendPrompt',
+      tabId: selectedTabId,
+      text,
+      attachments: [],
+      images: [],
+      forceQueue: false,
+    });
+    showToast(`已发送 ${baseCmd} 到本地 CLI 压缩上下文…`);
+  }
+
   async function handleSlashShortcut(trimmed) {
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
@@ -3361,10 +3516,11 @@
       return true;
     }
     if (cmd === '/compact' || cmd === '/compact-web') {
-      const eager = /--now|--eager/i.test(arg);
-      const focus = arg.replace(/--(now|eager|ai|local)/gi, '').trim();
-      await sendCommand({ type: 'compactToNewWeb', tabId: selectedTabId, focus, eager });
-      showToast('正在执行上下文压缩…');
+      if (cmd === '/compact-web') {
+        showToast('Gemini 网页任务模式无需手动压缩上下文；如需开启新任务请发送 /new', 3800);
+        return true;
+      }
+      await triggerCompactCommand(arg);
       return true;
     }
     if (cmd === '/restart-bridge') {
@@ -4958,7 +5114,7 @@
       '[data-tp-scope],[data-tp-view],[data-tp-range],[data-tp-merge],[data-tp-toggle-ses],[data-copy-ip],[data-mcp-toggle],' +
       '[data-web-sync],[data-web-refresh],[data-web-restart-bridge],[data-pull-url],' +
       '[data-ws-tab],[data-ws-select],[data-ws-newtab],[data-ws-pin],[data-dir-open],[data-dir-mkdir],' +
-      '[data-open-transport],[data-switch-lan],[data-native-mode]'
+      '[data-open-transport],[data-switch-lan],[data-switch-server],[data-del-cached-server],[data-native-mode]'
     );
     if (!target) return;
 
@@ -5068,7 +5224,7 @@
       else if (which === 'net') openNetDiagSheet(true);
       else if (which === 'mcp') openMcpSheet();
       else if (which === 'web') { tabsSheetSegment = 'web'; openWebConversationsTab(); }
-      else if (which === 'compact') { closeSheet(); await sendCommand({ type: 'compactToNewWeb', tabId: selectedTabId, focus: '' }); showToast('正在压缩上下文…'); }
+      else if (which === 'compact') { closeSheet(); await triggerCompactCommand(''); }
       else if (which === 'fork') { closeSheet(); await sendCommand({ type: 'forkSession', tabId: selectedTabId }); showToast('正在分支对话…'); }
       else if (which === 'newconv') { closeSheet(); await sendCommand({ type: 'newConversation', tabId: selectedTabId }); showToast('已开启新对话'); }
       return;
@@ -5091,8 +5247,7 @@
 
     if (target.hasAttribute('data-usage-compact')) {
       closeSheet();
-      await sendCommand({ type: 'compactToNewWeb', tabId: selectedTabId, focus: '' });
-      showToast('正在压缩上下文…');
+      await triggerCompactCommand('');
       return;
     }
 
@@ -5254,7 +5409,27 @@
 
     if (target.hasAttribute('data-switch-lan')) {
       const url = target.getAttribute('data-switch-lan');
-      if (url) navigateToEndpoint(url, true);
+      const label = target.getAttribute('data-switch-label') || '';
+      if (url) navigateToEndpoint(url, true, label);
+      return;
+    }
+
+    if (target.hasAttribute('data-switch-server')) {
+      const url = target.getAttribute('data-switch-server');
+      const isItemLan = target.getAttribute('data-switch-transport') === 'lan';
+      const label = target.getAttribute('data-switch-label') || '';
+      if (url) navigateToEndpoint(url, isItemLan, label);
+      return;
+    }
+
+    if (target.hasAttribute('data-del-cached-server')) {
+      ev.stopPropagation();
+      const url = target.getAttribute('data-del-cached-server');
+      if (url) {
+        removeServerHistory(url);
+        renderTransportSheet();
+        showToast('已从服务器缓存移除', 1800);
+      }
       return;
     }
 
@@ -5537,12 +5712,12 @@
         supportsKey: Boolean(h.supportsKey),
       };
       const curOrigin = window.location.origin;
-      const savedEp = loadSavedEndpoints();
-      if (serverTransport === 'lan') {
-        saveSavedEndpoints({ lanUrls: [curOrigin, ...savedEp.lanUrls] });
-      } else {
-        saveSavedEndpoints({ vpsUrl: curOrigin });
-      }
+      recordServerHistory({
+        url: curOrigin,
+        transport: serverTransport,
+        label: serverTransport === 'lan' ? (h.deviceName || window.location.host) : 'VPS 中继',
+        touch: true,
+      });
       updateTransportUI();
 
       if (!serverAuthCaps.authRequired) setLoginMode('open');
@@ -5563,6 +5738,7 @@
       pairAutoStatus.classList.remove('hidden');
       try {
         const res = await apiGet('/api/client/account-rooms', storedAcct.accountToken);
+        if (res.configuredVpsUrl) noteConfiguredVpsUrl(res.configuredVpsUrl);
         accountRooms = Array.isArray(res.rooms) ? res.rooms : [];
         reportDiscoveredLanCandidates();
         connectRoomsHubSse();
