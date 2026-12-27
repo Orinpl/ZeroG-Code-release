@@ -61,6 +61,7 @@
   const drawerDevicesList = document.getElementById('drawerDevicesList');
   const drawerWorkspaceBtn = document.getElementById('drawerWorkspaceBtn');
   const drawerWorkspaceLabel = document.getElementById('drawerWorkspaceLabel');
+  const drawerFilesBtn = document.getElementById('drawerFilesBtn');
   const drawerHistoryBtn = document.getElementById('drawerHistoryBtn');
   const drawerTabsList = document.getElementById('drawerTabsList');
   const drawerSwitchTransportBtn = document.getElementById('drawerSwitchTransportBtn');
@@ -131,6 +132,8 @@
   const tpsChipVal = document.getElementById('tpsChipVal');
   const usageChip = document.getElementById('usageChip');
   const imageFileInput = document.getElementById('imageFileInput');
+  const anyFileInput = document.getElementById('anyFileInput');
+  const dirUploadInput = document.getElementById('dirUploadInput');
   const promptInput = document.getElementById('promptInput');
   const altBusyBtn = document.getElementById('altBusyBtn');
   const sendOrStopBtn = document.getElementById('sendOrStopBtn');
@@ -219,6 +222,22 @@
     dirError: '',
     dirReqSeq: 0,
   };
+  let filesState = {
+    loading: false,
+    uploading: false,
+    downloadingPath: '',
+    progressText: '',
+    progressPct: 0,
+    readyLinkUrl: '',
+    readyLinkName: '',
+    error: '',
+    dir: '',
+    parent: '',
+    quickRoots: [],
+    directories: [],
+    files: [],
+    reqSeq: 0,
+  };
   let tokenPanelState = {
     loading: false,
     data: null,
@@ -270,6 +289,7 @@
     { name: '/ip', desc: '检测电脑 agy 出口 IP 与网络连通性' },
     { name: '/net', desc: '网络诊断与一键重连 agy' },
     { name: '/mcp', desc: '查看并启停电脑端 MCP 服务器' },
+    { name: '/files', desc: '浏览电脑文件、下载到手机或上传文件到电脑' },
     { name: '/storage', desc: '管理本地 agy 对话磁盘存储' },
     { name: '/sync', desc: '把本地 CLI 轮次同步到网页会话' },
     { name: '/pull', desc: '从 Gemini 网页拉取历史对话' },
@@ -2424,6 +2444,20 @@
         break;
       }
 
+      case 'directoryFilesListing': {
+        if (!ev.requestId || ev.requestId === filesState.reqSeq) {
+          filesState.loading = false;
+          filesState.error = ev.ok === false ? (ev.error || '无法读取目录') : '';
+          if (ev.dir) filesState.dir = ev.dir;
+          filesState.parent = ev.parent || '';
+          if (Array.isArray(ev.quickRoots)) filesState.quickRoots = ev.quickRoots;
+          filesState.directories = Array.isArray(ev.directories) ? ev.directories : [];
+          filesState.files = Array.isArray(ev.files) ? ev.files : [];
+          if (activeSheet === 'files') renderFilesSheet();
+        }
+        break;
+      }
+
       case 'notice': {
         if (!ev.tabId || ev.tabId === selectedTabId) {
           showToast(ev.text, ev.durationMs || 3200);
@@ -3500,6 +3534,10 @@
       openMcpSheet();
       return true;
     }
+    if (cmd === '/files' || cmd === '/download' || cmd === '/upload') {
+      openFilesSheet(arg || '');
+      return true;
+    }
     if (cmd === '/sync') {
       await sendCommand({ type: 'syncToWeb', tabId: selectedTabId });
       showToast('正在同步本地轮次到网页会话…');
@@ -3962,6 +4000,11 @@
           <span class="tool-tile-icon">📁</span>
           <span class="tool-tile-title">工作区与目录</span>
           <span class="tool-tile-sub">切换项目 · 浏览文件夹</span>
+        </button>
+        <button type="button" class="tool-tile" data-tool-open="files">
+          <span class="tool-tile-icon">📦</span>
+          <span class="tool-tile-title">文件传输</span>
+          <span class="tool-tile-sub">下载电脑文件 · 上传到电脑</span>
         </button>
         <button type="button" class="tool-tile" data-tool-open="usage">
           <span class="tool-tile-icon">📊</span>
@@ -4636,6 +4679,247 @@
     sendCommand({ type: 'readFileSnippet', tabId: selectedTabId, path: filePath, startLine, endLine, requestId: reqId });
   }
 
+  // ─── Sheet 9b: Mobile File Manager (Download from PC & Upload to PC) ───
+  function fileIconForExt(ext) {
+    const e = String(ext || '').toLowerCase();
+    if (e === '.apk' || e === '.vsix' || e === '.zip' || e === '.tar' || e === '.gz' || e === '.7z' || e === '.rar') return '📦';
+    if (e === '.png' || e === '.jpg' || e === '.jpeg' || e === '.webp' || e === '.gif' || e === '.svg') return '🖼';
+    if (e === '.mp4' || e === '.mov' || e === '.webm' || e === '.mkv') return '🎬';
+    if (e === '.mp3' || e === '.wav' || e === '.m4a' || e === '.ogg' || e === '.flac') return '🎵';
+    if (e === '.pdf' || e === '.doc' || e === '.docx' || e === '.xls' || e === '.xlsx' || e === '.ppt' || e === '.pptx') return '📕';
+    if (e === '.md' || e === '.txt' || e === '.log' || e === '.json' || e === '.yaml' || e === '.yml') return '📝';
+    return '📄';
+  }
+
+  function openFilesSheet(dir = '') {
+    filesState.loading = true;
+    filesState.error = '';
+    filesState.reqSeq += 1;
+    const reqId = filesState.reqSeq;
+    const target = dir || filesState.dir || workspaceState.currentCwd || '';
+    renderFilesSheet();
+    sendCommand({ type: 'listDirectoryFiles', tabId: selectedTabId, dir: target, requestId: reqId });
+  }
+
+  function uploadFileToPc(file, { targetDir = '', mode = 'save', onProgress = null } = {}) {
+    return new Promise((resolve, reject) => {
+      if (!session?.roomId || !session?.clientToken) {
+        reject(new Error('当前未连接到电脑设备'));
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/client/file-upload', true);
+      xhr.setRequestHeader('Authorization', `Bearer ${session.clientToken}`);
+      xhr.setRequestHeader('X-Room-Id', session.roomId);
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'upload.bin'));
+      if (targetDir) xhr.setRequestHeader('X-Target-Dir', encodeURIComponent(targetDir));
+      xhr.setRequestHeader('X-Upload-Mode', mode);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && typeof onProgress === 'function') {
+          onProgress(ev.loaded, ev.total);
+        }
+      };
+      xhr.onerror = () => reject(new Error('网络错误，上传失败'));
+      xhr.ontimeout = () => reject(new Error('上传超时'));
+      xhr.timeout = 180000;
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+        if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+          resolve(data);
+        } else {
+          reject(new Error(data.error || `上传失败 (HTTP ${xhr.status})`));
+        }
+      };
+      xhr.send(file);
+    });
+  }
+
+  async function downloadFileFromPc(remotePath, suggestedName = '') {
+    if (!session?.roomId || !session?.clientToken) {
+      showToast('请先连接到一台电脑设备');
+      return;
+    }
+    if (!remotePath) return;
+    const baseName = suggestedName || remotePath.split(/[\\/]/).pop() || 'file';
+    filesState.downloadingPath = remotePath;
+    filesState.progressText = `正在请求电脑准备 ${baseName}…`;
+    filesState.progressPct = 10;
+    filesState.readyLinkUrl = '';
+    filesState.readyLinkName = '';
+    filesState.error = '';
+    if (activeSheet === 'files') renderFilesSheet();
+    else showToast(`正在准备下载 ${baseName}…`, 2500);
+
+    try {
+      let info = await apiPost(
+        '/api/client/file-download-init',
+        { roomId: session.roomId, path: remotePath },
+        session.clientToken
+      );
+
+      // Over VPS Relay, poll while PC streams file bytes to Relay temp store
+      const deadline = Date.now() + 120000;
+      while (info.status !== 'ready' && Date.now() < deadline) {
+        if (info.status === 'error') {
+          throw new Error(info.error || '电脑端准备文件失败');
+        }
+        const pct = info.size > 0
+          ? Math.min(98, Math.max(12, Math.round((Number(info.receivedBytes || 0) / info.size) * 100)))
+          : 25;
+        filesState.progressPct = pct;
+        filesState.progressText = info.size > 0
+          ? `电脑正在传输 ${baseName} 至中继… ${formatBytes(info.receivedBytes || 0)} / ${formatBytes(info.size)} (${pct}%)`
+          : `电脑正在读取并传输 ${baseName}…`;
+        if (activeSheet === 'files') renderFilesSheet();
+        await new Promise((r) => setTimeout(r, 350));
+        info = await apiGet(`/api/client/file-transfer/${encodeURIComponent(info.transferId)}/status`, session.clientToken);
+      }
+
+      if (info.status !== 'ready' || !info.downloadUrl) {
+        throw new Error(info.error || '等待电脑端传输超时');
+      }
+
+      const fileName = info.fileName || baseName;
+      const fullUrl = new URL(info.downloadUrl, window.location.origin).href;
+      filesState.downloadingPath = '';
+      filesState.progressPct = 100;
+      filesState.progressText = `✅ ${fileName}（${formatBytes(info.size || 0)}）已就绪`;
+      filesState.readyLinkUrl = fullUrl;
+      filesState.readyLinkName = fileName;
+      if (activeSheet === 'files') renderFilesSheet();
+
+      if (nativeBridge && typeof nativeBridge.downloadFile === 'function') {
+        nativeBridge.downloadFile(fullUrl, fileName);
+        showToast(`⬇ 已调用系统下载 ${fileName}`, 2800);
+      } else if (nativeBridge) {
+        // Legacy APK (v1.0.0–v1.1.1) WebView has no DownloadListener: copy signed 5-min URL for phone browser
+        copyToClipboard(fullUrl, '已复制 5 分钟直链！旧版 APP 请粘贴到手机浏览器直接下载');
+        if (activeSheet !== 'files') {
+          showToast('旧版 APP 请将已复制的下载链接粘贴到手机浏览器下载', 4500);
+        }
+      } else {
+        const a = document.createElement('a');
+        a.href = fullUrl;
+        a.download = fileName;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        showToast(`⬇ 开始下载 ${fileName}`, 2500);
+      }
+    } catch (err) {
+      filesState.downloadingPath = '';
+      filesState.progressText = '';
+      filesState.progressPct = 0;
+      filesState.error = err?.message || '下载失败';
+      if (activeSheet === 'files') renderFilesSheet();
+      showToast(`下载失败：${filesState.error}`, 3800);
+    }
+  }
+
+  function renderFilesSheet() {
+    const ro = Boolean(session?.readOnly);
+    openSheet(
+      'files',
+      '📦 文件传输（电脑 ↔ 手机）',
+      `<button type="button" class="sheet-hdr-btn" data-files-refresh ${filesState.loading ? 'disabled' : ''}>${filesState.loading ? '…' : '⟳ 刷新'}</button>`
+    );
+
+    let html = '';
+
+    // Quick root shortcuts
+    const roots = Array.isArray(filesState.quickRoots) ? filesState.quickRoots : [];
+    if (roots.length) {
+      html +=
+        `<div class="mob-ws-roots">` +
+        roots.map((r) => `<button type="button" class="mob-ws-root" data-files-open="${escHtml(r.path)}">${escHtml(r.label || r.path)}</button>`).join('') +
+        `</div>`;
+    }
+
+    // Current directory + Upload CTA
+    html +=
+      `<div class="dash-card" style="margin-bottom:8px">` +
+        `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">` +
+          `<div class="mob-ws-path" style="margin:0;flex:1">${escHtml(filesState.dir || '正在加载电脑目录…')}</div>` +
+          (filesState.parent ? `<button type="button" class="mob-ws-btn" data-files-open="${escHtml(filesState.parent)}">⬆ 上级</button>` : '') +
+        `</div>` +
+        (!ro
+          ? `<div style="display:flex;gap:6px;margin-top:8px">` +
+              `<button type="button" class="primary-btn" style="flex:1;padding:8px 10px;font-size:12.5px" data-files-upload ${filesState.uploading ? 'disabled' : ''}>${filesState.uploading ? '⬆ 上传中…' : '⬆ 上传手机文件到此目录'}</button>` +
+            `</div>`
+          : '') +
+      `</div>`;
+
+    // Active progress / Ready direct-link card
+    if (filesState.progressText) {
+      html +=
+        `<div class="mob-xfer-banner">` +
+          `<div style="word-break:break-all">${escHtml(filesState.progressText)}</div>` +
+          (filesState.progressPct > 0 && filesState.progressPct < 100
+            ? `<div class="mob-xfer-bar"><div class="mob-xfer-bar-fill" style="width:${filesState.progressPct}%"></div></div>`
+            : '') +
+          (filesState.readyLinkUrl
+            ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">` +
+                `<button type="button" class="secondary-btn" style="padding:6px 10px;font-size:12px" data-files-copy-dl="${escHtml(filesState.readyLinkUrl)}">🔗 复制 5 分钟下载直链</button>` +
+                (!nativeBridge
+                  ? `<a class="primary-btn" style="padding:6px 10px;font-size:12px;text-decoration:none;display:inline-flex;align-items:center" href="${escHtml(filesState.readyLinkUrl)}" download="${escHtml(filesState.readyLinkName || 'file')}">⬇ 重新下载</a>`
+                  : '') +
+              `</div>`
+            : '') +
+        `</div>`;
+    }
+
+    if (filesState.error) {
+      html += `<div class="pair-error" style="margin-bottom:8px">${escHtml(filesState.error)}</div>`;
+    }
+
+    if (filesState.loading && !filesState.directories.length && !filesState.files.length) {
+      html += `<div style="color:var(--muted);font-size:12.5px;padding:20px 4px;text-align:center">正在读取电脑目录…</div>`;
+    } else {
+      if (filesState.directories.length) {
+        html += `<div class="dash-section-label">文件夹（${filesState.directories.length}）</div>`;
+        html += filesState.directories
+          .map(
+            (d) =>
+              `<button type="button" class="mob-dir-item" data-files-open="${escHtml(d.path)}">` +
+                `<span>📂</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(d.name)}</span><span style="color:var(--muted)">›</span>` +
+              `</button>`
+          )
+          .join('');
+      }
+
+      if (filesState.files.length) {
+        html += `<div class="dash-section-label">文件（${filesState.files.length} · 按最新修改排序）</div>`;
+        html += filesState.files
+          .map((f) => {
+            const busyThis = filesState.downloadingPath === f.path;
+            return `
+              <div class="mob-file-item">
+                <span class="mob-file-icon">${fileIconForExt(f.ext)}</span>
+                <div class="mob-file-main">
+                  <div class="mob-file-name">${escHtml(f.name)}</div>
+                  <div class="mob-file-meta">${escHtml(formatBytes(f.size || 0))}</div>
+                </div>
+                <div class="mob-file-acts">
+                  <button type="button" class="mob-ws-btn" data-files-attach="${escHtml(f.path)}" data-files-name="${escHtml(f.name)}" title="引用到对话">📎</button>
+                  <button type="button" class="primary-btn" style="padding:5px 10px;font-size:12px;width:auto" data-files-download="${escHtml(f.path)}" data-files-name="${escHtml(f.name)}" ${busyThis ? 'disabled' : ''}>${busyThis ? '…' : '⬇ 下载'}</button>
+                </div>
+              </div>`;
+          })
+          .join('');
+      }
+
+      if (!filesState.directories.length && !filesState.files.length && !filesState.error) {
+        html += `<div style="color:var(--muted);font-size:12.5px;padding:18px 4px;text-align:center">此目录为空</div>`;
+      }
+    }
+
+    sheetBody.innerHTML = html;
+  }
+
   function renderFileSnippetSheet() {
     const sn = fileSnippetState.snippet;
     if (!sn) return;
@@ -4647,6 +4931,7 @@
       'file',
       `📄 ${(sn.fileName || '文件预览') + rangeLabel}`,
       (sn.ok ? `<button type="button" class="sheet-hdr-btn" data-snippet-copy>复制</button>` : '') +
+      (sn.fullPath ? `<button type="button" class="sheet-hdr-btn" data-snippet-download>⬇ 下载</button>` : '') +
       (!ro && sn.fullPath ? `<button type="button" class="sheet-hdr-btn" data-snippet-open-pc>电脑打开</button>` : '')
     );
     if (!sn.ok) {
@@ -4880,6 +5165,13 @@
     });
   }
 
+  if (drawerFilesBtn) {
+    drawerFilesBtn.addEventListener('click', () => {
+      closeDrawer();
+      openFilesSheet('');
+    });
+  }
+
   if (heroWorkspaceBtn) {
     heroWorkspaceBtn.addEventListener('click', () => openWorkspaceSheet('list'));
   }
@@ -5060,6 +5352,10 @@
       else openWorkspaceSheet('list');
       return;
     }
+    if (btn.hasAttribute('data-files-refresh')) {
+      openFilesSheet(filesState.dir || '');
+      return;
+    }
     if (btn.hasAttribute('data-tp-to-usage')) {
       openUsageSheet(false);
       return;
@@ -5097,6 +5393,13 @@
       copyToClipboard(fileSnippetState.snippet?.content || '', '代码片段已复制');
       return;
     }
+    if (btn.hasAttribute('data-snippet-download')) {
+      const sn = fileSnippetState.snippet;
+      if (sn?.fullPath) {
+        downloadFileFromPc(sn.fullPath, sn.fileName || '');
+      }
+      return;
+    }
     if (btn.hasAttribute('data-snippet-open-pc')) {
       const sn = fileSnippetState.snippet;
       if (sn?.fullPath) {
@@ -5114,6 +5417,7 @@
       '[data-tp-scope],[data-tp-view],[data-tp-range],[data-tp-merge],[data-tp-toggle-ses],[data-copy-ip],[data-mcp-toggle],' +
       '[data-web-sync],[data-web-refresh],[data-web-restart-bridge],[data-pull-url],' +
       '[data-ws-tab],[data-ws-select],[data-ws-newtab],[data-ws-pin],[data-dir-open],[data-dir-mkdir],' +
+      '[data-files-open],[data-files-download],[data-files-attach],[data-files-upload],[data-files-copy-dl],' +
       '[data-open-transport],[data-switch-lan],[data-switch-server],[data-del-cached-server],[data-native-mode]'
     );
     if (!target) return;
@@ -5219,6 +5523,7 @@
       const which = target.getAttribute('data-tool-open');
       if (which === 'transport') renderTransportSheet();
       else if (which === 'workspace') openWorkspaceSheet('list');
+      else if (which === 'files') openFilesSheet('');
       else if (which === 'usage') openUsageSheet(false);
       else if (which === 'tokenpanel') openTokenPanelSheet(false);
       else if (which === 'net') openNetDiagSheet(true);
@@ -5399,6 +5704,46 @@
         parentDir: workspaceState.browseDir || workspaceState.currentCwd || '',
         name: name.trim(),
       });
+      return;
+    }
+
+    if (target.hasAttribute('data-files-open')) {
+      const dir = target.getAttribute('data-files-open') || '';
+      openFilesSheet(dir);
+      return;
+    }
+
+    if (target.hasAttribute('data-files-download')) {
+      const p = target.getAttribute('data-files-download') || '';
+      const name = target.getAttribute('data-files-name') || '';
+      if (p) downloadFileFromPc(p, name);
+      return;
+    }
+
+    if (target.hasAttribute('data-files-attach')) {
+      const p = target.getAttribute('data-files-attach') || '';
+      const name = target.getAttribute('data-files-name') || p.split(/[\\/]/).pop() || 'file';
+      if (p && !pendingAttachments.some((a) => a.fsPath === p)) {
+        pendingAttachments.push({ fsPath: p, relativePath: p, fileName: name });
+        renderAttachmentPreviews();
+        updateComposerControls();
+      }
+      closeSheet();
+      showToast(`已附加 ${name} 到对话`, 2000);
+      return;
+    }
+
+    if (target.hasAttribute('data-files-upload')) {
+      if (dirUploadInput) {
+        dirUploadInput.value = '';
+        dirUploadInput.click();
+      }
+      return;
+    }
+
+    if (target.hasAttribute('data-files-copy-dl')) {
+      const u = target.getAttribute('data-files-copy-dl') || '';
+      if (u) copyToClipboard(u, '已复制下载直链（5 分钟内有效）');
       return;
     }
 
@@ -5682,6 +6027,109 @@
     renderImagePreviews();
     updateComposerControls();
   });
+
+  if (anyFileInput) {
+    anyFileInput.addEventListener('change', async () => {
+      const files = Array.from(anyFileInput.files || []).slice(0, 6);
+      anyFileInput.value = '';
+      if (!files.length) return;
+      if (session?.readOnly) {
+        showToast('当前电脑端为仅查看模式，不允许上传文件');
+        return;
+      }
+      for (const f of files) {
+        if (f.type && f.type.startsWith('image/') && f.size <= 4 * 1024 * 1024) {
+          const dataUrl = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => resolve('');
+            reader.readAsDataURL(f);
+          });
+          const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+          if (base64) {
+            const thumb = await makeImageThumbnail(dataUrl);
+            pendingImages.push({
+              name: f.name,
+              mimeType: f.type || 'image/png',
+              data: base64,
+              thumbData: thumb.thumbData,
+              thumbMimeType: thumb.thumbMimeType,
+            });
+            renderImagePreviews();
+            updateComposerControls();
+            continue;
+          }
+        }
+        if (f.size > 150 * 1024 * 1024) {
+          showToast(`文件 ${f.name} 超过 150MB 限制`);
+          continue;
+        }
+        try {
+          showToast(`⬆ 正在上传 ${f.name}…`, 15000);
+          const res = await uploadFileToPc(f, {
+            mode: 'chat',
+            onProgress: (loaded, total) => {
+              const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+              showToast(`⬆ 上传 ${f.name} (${pct}%)…`, 15000);
+            },
+          });
+          if (!pendingAttachments.some((a) => a.fsPath === res.savedPath)) {
+            pendingAttachments.push({
+              fsPath: res.savedPath,
+              relativePath: res.relativePath || res.savedPath,
+              fileName: res.fileName || f.name,
+            });
+          }
+          renderAttachmentPreviews();
+          updateComposerControls();
+          showToast(`✓ 已上传并附加 ${res.fileName || f.name}`, 2400);
+        } catch (err) {
+          showToast(`上传 ${f.name} 失败：${err?.message || err}`, 3600);
+        }
+      }
+    });
+  }
+
+  if (dirUploadInput) {
+    dirUploadInput.addEventListener('change', async () => {
+      const files = Array.from(dirUploadInput.files || []).slice(0, 8);
+      dirUploadInput.value = '';
+      if (!files.length) return;
+      filesState.uploading = true;
+      filesState.error = '';
+      filesState.readyLinkUrl = '';
+      let okCount = 0;
+      for (const f of files) {
+        if (f.size > 150 * 1024 * 1024) {
+          filesState.error = `文件 ${f.name} 超过 150MB 限制`;
+          continue;
+        }
+        filesState.progressText = `⬆ 正在上传 ${f.name} 到当前目录…`;
+        filesState.progressPct = 5;
+        if (activeSheet === 'files') renderFilesSheet();
+        try {
+          await uploadFileToPc(f, {
+            targetDir: filesState.dir || '',
+            mode: 'save',
+            onProgress: (loaded, total) => {
+              const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+              filesState.progressPct = pct;
+              filesState.progressText = `⬆ 正在上传 ${f.name}… ${formatBytes(loaded)} / ${formatBytes(total)} (${pct}%)`;
+              if (activeSheet === 'files') renderFilesSheet();
+            },
+          });
+          okCount += 1;
+        } catch (err) {
+          filesState.error = `上传 ${f.name} 失败：${err?.message || err}`;
+        }
+      }
+      filesState.uploading = false;
+      filesState.progressText = okCount > 0 ? `✅ 成功上传 ${okCount} 个文件到当前目录` : '';
+      filesState.progressPct = okCount > 0 ? 100 : 0;
+      if (activeSheet === 'files') openFilesSheet(filesState.dir || '');
+      if (okCount > 0) showToast(`✓ 已上传 ${okCount} 个文件到电脑`, 2600);
+    });
+  }
 
   imagePreviewBar.addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-rm-img]');

@@ -9,7 +9,7 @@
   <title>ZeroG Remote</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/app.css?v=1.5.6" />
+  <link rel="stylesheet" href="/app.css?v=1.6.0" />
 </head>
 <body>
   <!-- Login Screen (DSH Clean Surface — Account / Access Key / LAN Open) -->
@@ -216,6 +216,11 @@
             <span id="drawerWorkspaceLabel" class="dsh-nav-text">切换工作区</span>
             <span class="dsh-nav-chev">›</span>
           </button>
+          <button id="drawerFilesBtn" class="dsh-nav-row" type="button" style="margin-top:4px">
+            <span class="dsh-nav-icon">📦</span>
+            <span class="dsh-nav-text">文件传输（下载 / 上传）</span>
+            <span class="dsh-nav-chev">›</span>
+          </button>
         </div>
 
         <!-- Open Sessions & History on Active Device -->
@@ -390,6 +395,13 @@
                     <path d="M2.5 3A1.5 1.5 0 0 0 1 4.5v7A1.5 1.5 0 0 0 2.5 13h11a1.5 1.5 0 0 0 1.5-1.5v-7A1.5 1.5 0 0 0 13.5 3h-11Zm0 1.5h11v5.09l-2.22-2.22a.75.75 0 0 0-1.06 0L7.5 10.09 5.78 8.37a.75.75 0 0 0-1.06 0L2.5 10.59V4.5Zm3 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z"/>
                   </svg>
                 </label>
+                <label class="attach-btn" title="上传文件并附加到对话">
+                  <input id="anyFileInput" type="file" multiple hidden />
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+                    <path d="M10.75 2.5a2.75 2.75 0 0 1 1.944 4.694l-5.38 5.38a1.75 1.75 0 0 1-2.475-2.474l4.85-4.85a.75.75 0 1 1 1.06 1.06l-4.85 4.85a.25.25 0 0 0 .354.354l5.38-5.38a1.25 1.25 0 0 0-1.768-1.768l-5.734 5.734a2.75 2.75 0 1 0 3.89 3.889l4.496-4.496a.75.75 0 0 1 1.06 1.06l-4.496 4.497a4.25 4.25 0 0 1-6.01-6.01L8.806 3.306A2.742 2.742 0 0 1 10.75 2.5Z"/>
+                  </svg>
+                </label>
+                <input id="dirUploadInput" type="file" multiple hidden />
                 <button id="modeChipBtn" class="meta-pill" type="button">
                   <span id="modeDot" class="mode-dot"></span>
                   <span id="modeChipLabel">Accept edits</span>
@@ -453,6 +465,6 @@
     <div id="imgLightboxCaption" class="img-lightbox-caption"></div>
   </div>
 
-  <script src="/app.js?v=1.5.6"></script>
+  <script src="/app.js?v=1.6.0"></script>
 </body>
 </html>

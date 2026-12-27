@@ -16,6 +16,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +25,206 @@ import { createMcpGateway } from './mcpGateway.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.5.6';
+const RELAY_VERSION = '1.6.0';
+const MAX_FILE_TRANSFER_BYTES = 150 * 1024 * 1024;
+const MAX_TOTAL_TRANSFER_BYTES = 450 * 1024 * 1024;
+const FILE_TRANSFER_TTL_MS = 5 * 60 * 1000;
+const FILE_XFER_DIR = path.join(os.tmpdir(), 'zerog-relay-xfer');
+
+try {
+  fs.rmSync(FILE_XFER_DIR, { recursive: true, force: true });
+  fs.mkdirSync(FILE_XFER_DIR, { recursive: true });
+} catch (_) {}
+
+/**
+ * Ephemeral binary file transfer store (zero long-term persistence, auto-reaped after TTL).
+ * transferId -> {
+ *   id, kind: 'download'|'upload', roomId, clientId, state: 'pending'|'streaming'|'ready'|'error',
+ *   fileName, size, receivedBytes, tmpPath, error, savedPath, relativePath,
+ *   createdAt, expiresAt, waiters: Array<{ resolve, timer }>
+ * }
+ */
+const fileTransfers = new Map();
+
+function sanitizeFileName(raw) {
+  const base = path.basename(String(raw || '').trim() || 'file.bin');
+  const clean = base.replace(/[\\/:*?"<>|\r\n\x00-\x1f]/g, '_').trim();
+  return (clean || 'file.bin').slice(0, 180);
+}
+
+function getDownloadMime(fileName) {
+  const ext = path.extname(String(fileName || '')).toLowerCase();
+  const map = {
+    '.apk': 'application/vnd.android.package-archive',
+    '.zip': 'application/zip',
+    '.vsix': 'application/zip',
+    '.gz': 'application/gzip',
+    '.tar': 'application/x-tar',
+    '.pdf': 'application/pdf',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.mp4': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.txt': 'text/plain; charset=utf-8',
+    '.md': 'text/markdown; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.log': 'text/plain; charset=utf-8',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function buildContentDisposition(fileName) {
+  const safe = sanitizeFileName(fileName);
+  const ascii = safe.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download.bin';
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(safe)}`;
+}
+
+function removeFileTransfer(id) {
+  const xfer = fileTransfers.get(id);
+  if (!xfer) return;
+  fileTransfers.delete(id);
+  if (xfer.tmpPath) {
+    try { fs.unlinkSync(xfer.tmpPath); } catch (_) {}
+  }
+  if (Array.isArray(xfer.waiters)) {
+    for (const w of xfer.waiters) {
+      clearTimeout(w.timer);
+      try { w.resolve(xfer); } catch (_) {}
+    }
+    xfer.waiters = [];
+  }
+}
+
+function evictFileTransfersIfNeeded() {
+  let total = 0;
+  for (const x of fileTransfers.values()) total += Number(x.size || x.receivedBytes || 0);
+  if (total <= MAX_TOTAL_TRANSFER_BYTES) return;
+  const sorted = [...fileTransfers.values()].sort((a, b) => a.createdAt - b.createdAt);
+  for (const x of sorted) {
+    if (total <= MAX_TOTAL_TRANSFER_BYTES) break;
+    if (x.state === 'streaming') continue;
+    total -= Number(x.size || x.receivedBytes || 0);
+    removeFileTransfer(x.id);
+  }
+}
+
+function resolveTransferWaiters(xfer) {
+  if (!xfer || !Array.isArray(xfer.waiters) || !xfer.waiters.length) return;
+  const list = xfer.waiters.splice(0, xfer.waiters.length);
+  for (const w of list) {
+    clearTimeout(w.timer);
+    try { w.resolve(xfer); } catch (_) {}
+  }
+}
+
+function waitForTransferDone(xfer, timeoutMs = 60000) {
+  if (xfer.state === 'ready' || xfer.state === 'error') return Promise.resolve(xfer);
+  return new Promise((resolve) => {
+    const entry = {
+      resolve,
+      timer: setTimeout(() => {
+        const idx = xfer.waiters.indexOf(entry);
+        if (idx >= 0) xfer.waiters.splice(idx, 1);
+        resolve(xfer);
+      }, timeoutMs),
+    };
+    xfer.waiters.push(entry);
+  });
+}
+
+function streamRequestToTempFile(req, tmpPath, maxBytes, onProgress) {
+  return new Promise((resolve, reject) => {
+    try { fs.mkdirSync(path.dirname(tmpPath), { recursive: true }); } catch (_) {}
+    const ws = fs.createWriteStream(tmpPath);
+    let received = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try { ws.destroy(); } catch (_) {}
+      try { fs.unlinkSync(tmpPath); } catch (_) {}
+      reject(err);
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      received += chunk.length;
+      if (received > maxBytes) {
+        const e = new Error(`文件超出单文件大小上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+        e.statusCode = 413;
+        req.destroy();
+        fail(e);
+        return;
+      }
+      if (onProgress) onProgress(received);
+      if (!ws.write(chunk)) {
+        req.pause();
+        ws.once('drain', () => req.resume());
+      }
+    });
+    req.on('end', () => {
+      if (settled) return;
+      ws.end();
+    });
+    req.on('aborted', () => fail(new Error('Transfer aborted by sender')));
+    req.on('error', (err) => fail(err));
+    ws.on('error', (err) => fail(err));
+    ws.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      resolve(received);
+    });
+  });
+}
+
+function streamFileToHttp(req, res, filePath, fileName, totalSize) {
+  const mime = getDownloadMime(fileName);
+  const disp = buildContentDisposition(fileName);
+  const rangeHdr = String(req.headers.range || '').trim();
+  if (rangeHdr && rangeHdr.startsWith('bytes=')) {
+    const m = rangeHdr.match(/^bytes=(\d*)-(\d*)$/);
+    if (m) {
+      const start = m[1] ? Number(m[1]) : Math.max(0, totalSize - Number(m[2] || 0));
+      const end = m[2] ? Math.min(totalSize - 1, Number(m[2])) : (totalSize - 1);
+      if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && end < totalSize) {
+        res.writeHead(206, {
+          'Content-Type': mime,
+          'Content-Disposition': disp,
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+          'Content-Length': end - start + 1,
+          'Cache-Control': 'no-store',
+        });
+        const rs = fs.createReadStream(filePath, { start, end });
+        rs.on('error', () => { try { res.destroy(); } catch (_) {} });
+        rs.pipe(res);
+        return;
+      }
+    }
+  }
+  res.writeHead(200, {
+    'Content-Type': mime,
+    'Content-Disposition': disp,
+    'Accept-Ranges': 'bytes',
+    'Content-Length': totalSize,
+    'Cache-Control': 'no-store',
+  });
+  const rs = fs.createReadStream(filePath);
+  rs.on('error', () => { try { res.destroy(); } catch (_) {} });
+  rs.pipe(res);
+}
+
+function decodeHeaderUri(val) {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  try { return decodeURIComponent(s); } catch (_) { return s; }
+}
 
 // ─── Configuration Loading ───
 function loadJsonIfExists(filePath) {
@@ -1110,6 +1310,106 @@ async function handleRequest(req, res) {
       return;
     }
 
+    // 8b. Host File Transfer Endpoints (PC <-> Relay ephemeral binary streaming)
+    const hostXferMatch = pathname.match(/^\/api\/host\/file-transfer\/([a-f0-9]{24,64})(\/(fail|complete))?$/);
+    if (hostXferMatch) {
+      const transferId = hostXferMatch[1];
+      const subAction = hostXferMatch[3] || '';
+      const xfer = fileTransfers.get(transferId);
+      if (!xfer) {
+        sendJson(res, 404, { ok: false, error: 'File transfer expired or not found' });
+        return;
+      }
+      const room = rooms.get(xfer.roomId);
+      const token = getBearerToken(req, urlObj);
+      if (!room || !safeEqual(token, room.hostToken)) {
+        sendJson(res, 401, { ok: false, error: 'Invalid host token for transfer' });
+        return;
+      }
+
+      // Host uploads requested file bytes to Relay (PC -> Phone download)
+      if (method === 'POST' && !subAction && xfer.kind === 'download') {
+        const fileName = sanitizeFileName(decodeHeaderUri(req.headers['x-file-name']) || xfer.fileName);
+        const declaredSize = Number(req.headers['x-file-size'] || req.headers['content-length'] || 0);
+        if (declaredSize > MAX_FILE_TRANSFER_BYTES) {
+          xfer.state = 'error';
+          xfer.error = `文件超出上限 (${Math.round(MAX_FILE_TRANSFER_BYTES / (1024 * 1024))} MB)`;
+          resolveTransferWaiters(xfer);
+          sendJson(res, 413, { ok: false, error: xfer.error });
+          return;
+        }
+        xfer.fileName = fileName;
+        xfer.size = declaredSize;
+        xfer.state = 'streaming';
+        xfer.tmpPath = path.join(FILE_XFER_DIR, `dl_${transferId}.bin`);
+        try {
+          const written = await streamRequestToTempFile(req, xfer.tmpPath, MAX_FILE_TRANSFER_BYTES, (n) => {
+            xfer.receivedBytes = n;
+          });
+          xfer.size = written;
+          xfer.receivedBytes = written;
+          xfer.state = 'ready';
+          xfer.expiresAt = Date.now() + FILE_TRANSFER_TTL_MS;
+          evictFileTransfersIfNeeded();
+          resolveTransferWaiters(xfer);
+          sendJson(res, 200, { ok: true, size: written });
+        } catch (err) {
+          xfer.state = 'error';
+          xfer.error = err?.message || 'Host upload failed';
+          resolveTransferWaiters(xfer);
+          sendJson(res, err?.statusCode || 500, { ok: false, error: xfer.error });
+        }
+        return;
+      }
+
+      // Host reports error preparing download
+      if (method === 'POST' && subAction === 'fail') {
+        const body = await readJsonBody(req, 16 * 1024);
+        xfer.state = 'error';
+        xfer.error = String(body.error || '电脑端读取文件失败');
+        resolveTransferWaiters(xfer);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // Host pulls phone-uploaded file bytes from Relay (Phone -> PC upload)
+      if (method === 'GET' && !subAction && xfer.kind === 'upload') {
+        if (!xfer.tmpPath || !fs.existsSync(xfer.tmpPath)) {
+          sendJson(res, 404, { ok: false, error: 'Uploaded payload missing' });
+          return;
+        }
+        const st = fs.statSync(xfer.tmpPath);
+        streamFileToHttp(req, res, xfer.tmpPath, xfer.fileName, st.size);
+        return;
+      }
+
+      // Host confirms phone-uploaded file saved on PC
+      if (method === 'POST' && subAction === 'complete' && xfer.kind === 'upload') {
+        const body = await readJsonBody(req, 32 * 1024);
+        if (xfer.tmpPath) {
+          try { fs.unlinkSync(xfer.tmpPath); } catch (_) {}
+          xfer.tmpPath = '';
+        }
+        if (body.ok) {
+          xfer.state = 'ready';
+          xfer.savedPath = String(body.savedPath || '');
+          xfer.relativePath = String(body.relativePath || '');
+          xfer.fileName = sanitizeFileName(body.fileName || xfer.fileName);
+          xfer.size = Number(body.size || xfer.size || 0);
+        } else {
+          xfer.state = 'error';
+          xfer.error = String(body.error || '电脑端保存文件失败');
+        }
+        xfer.expiresAt = Date.now() + 60 * 1000;
+        resolveTransferWaiters(xfer);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      sendJson(res, 400, { ok: false, error: 'Invalid file transfer action' });
+      return;
+    }
+
     // 9. Phone Client Account Login (Fixed Username + Password — survives Relay & PC restarts!)
     if (method === 'POST' && pathname === '/api/client/account-login') {
       if (!checkRateLimit(`acct:${ip}`, 15, 5 * 60 * 1000)) {
@@ -1547,6 +1847,7 @@ async function handleRequest(req, res) {
         'readFileSnippet',
         'listWorkspaces',
         'listDirectory',
+        'listDirectoryFiles',
       ]);
       if (room.readOnly && !READ_ONLY_ALLOWED.has(command.type)) {
         sendJson(res, 403, { ok: false, error: '当前电脑端设置为「仅查看」模式，不允许远程操作。' });
@@ -1560,6 +1861,224 @@ async function handleRequest(req, res) {
         command,
       });
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // 12. Phone Client File Download Init (Phone -> Relay -> PC streams file -> signed download URL)
+    if (method === 'POST' && pathname === '/api/client/file-download-init') {
+      const body = await readJsonBody(req, 32 * 1024);
+      const roomId = String(body.roomId || '').trim();
+      const reqPath = String(body.path || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const room = rooms.get(roomId);
+      if (!room) {
+        sendJson(res, 404, { ok: false, error: 'Room not found or desktop disconnected.' });
+        return;
+      }
+      let client = null;
+      for (const c of room.clients.values()) {
+        if (safeEqual(c.clientToken, token)) { client = c; break; }
+      }
+      if (!client) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized client.' });
+        return;
+      }
+      if (!room.hostRes || room.hostRes.writableEnded) {
+        sendJson(res, 503, { ok: false, error: '电脑端当前离线，无法下载文件。' });
+        return;
+      }
+      if (!reqPath) {
+        sendJson(res, 400, { ok: false, error: '缺少文件路径' });
+        return;
+      }
+
+      const transferId = crypto.randomBytes(24).toString('hex');
+      const xfer = {
+        id: transferId,
+        kind: 'download',
+        roomId: room.roomId,
+        clientId: client.clientId,
+        state: 'pending',
+        fileName: sanitizeFileName(path.basename(reqPath)),
+        size: 0,
+        receivedBytes: 0,
+        tmpPath: '',
+        error: '',
+        savedPath: '',
+        relativePath: '',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + FILE_TRANSFER_TTL_MS,
+        waiters: [],
+      };
+      fileTransfers.set(transferId, xfer);
+
+      writeSse(room.hostRes, 'command', {
+        clientId: client.clientId,
+        clientLabel: client.label,
+        command: {
+          type: 'uploadFileToRelay',
+          transferId,
+          path: reqPath,
+          maxBytes: MAX_FILE_TRANSFER_BYTES,
+        },
+      });
+
+      sendJson(res, 200, {
+        ok: true,
+        transferId,
+        status: xfer.state,
+        fileName: xfer.fileName,
+        size: xfer.size,
+        receivedBytes: xfer.receivedBytes,
+        downloadUrl: '',
+      });
+      return;
+    }
+
+    // 13. Phone Client File Transfer Status Poll
+    const xferStatusMatch = pathname.match(/^\/api\/client\/file-transfer\/([a-f0-9]{24,64})\/status$/);
+    if (method === 'GET' && xferStatusMatch) {
+      const transferId = xferStatusMatch[1];
+      const xfer = fileTransfers.get(transferId);
+      if (!xfer) {
+        sendJson(res, 404, { ok: false, error: '传输任务已过期或不存在' });
+        return;
+      }
+      const room = rooms.get(xfer.roomId);
+      const token = getBearerToken(req, urlObj);
+      let authed = false;
+      if (room) {
+        for (const c of room.clients.values()) {
+          if (safeEqual(c.clientToken, token)) { authed = true; break; }
+        }
+      }
+      if (!authed) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized client.' });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: xfer.state !== 'error',
+        transferId: xfer.id,
+        status: xfer.state,
+        fileName: xfer.fileName,
+        size: xfer.size,
+        receivedBytes: xfer.receivedBytes,
+        error: xfer.error || '',
+        savedPath: xfer.savedPath || '',
+        relativePath: xfer.relativePath || '',
+        downloadUrl:
+          xfer.state === 'ready' && xfer.kind === 'download'
+            ? `/api/client/file-dl/${xfer.id}/${encodeURIComponent(xfer.fileName)}`
+            : '',
+      });
+      return;
+    }
+
+    // 14. Phone / Browser / Android DownloadManager Direct Binary Download (48-hex crypto token, 5 min TTL)
+    const dlMatch = pathname.match(/^\/api\/client\/file-dl\/([a-f0-9]{24,64})(?:\/.*)?$/);
+    if (method === 'GET' && dlMatch) {
+      const transferId = dlMatch[1];
+      const xfer = fileTransfers.get(transferId);
+      if (!xfer || xfer.kind !== 'download' || xfer.state !== 'ready' || !xfer.tmpPath || !fs.existsSync(xfer.tmpPath)) {
+        sendJson(res, 404, { ok: false, error: '下载链接已过期或文件尚未就绪，请重新发起下载。' });
+        return;
+      }
+      const st = fs.statSync(xfer.tmpPath);
+      streamFileToHttp(req, res, xfer.tmpPath, xfer.fileName, st.size);
+      return;
+    }
+
+    // 15. Phone Client Binary File Upload (Phone -> Relay -> PC Workspace / Chat Attachment)
+    if (method === 'POST' && pathname === '/api/client/file-upload') {
+      const roomId = String(req.headers['x-room-id'] || urlObj.searchParams.get('roomId') || '').trim();
+      const token = getBearerToken(req, urlObj);
+      const room = rooms.get(roomId);
+      if (!room) {
+        sendJson(res, 404, { ok: false, error: 'Room not found or desktop disconnected.' });
+        return;
+      }
+      let client = null;
+      for (const c of room.clients.values()) {
+        if (safeEqual(c.clientToken, token)) { client = c; break; }
+      }
+      if (!client) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized client.' });
+        return;
+      }
+      if (room.readOnly) {
+        sendJson(res, 403, { ok: false, error: '当前电脑端设置为「仅查看」模式，不允许上传文件。' });
+        return;
+      }
+      if (!room.hostRes || room.hostRes.writableEnded) {
+        sendJson(res, 503, { ok: false, error: '电脑端当前离线，无法上传文件。' });
+        return;
+      }
+
+      const fileName = sanitizeFileName(decodeHeaderUri(req.headers['x-file-name']) || urlObj.searchParams.get('fileName') || 'upload.bin');
+      const targetDir = decodeHeaderUri(req.headers['x-target-dir']) || '';
+      const mode = String(req.headers['x-upload-mode'] || urlObj.searchParams.get('mode') || 'save').trim();
+      const transferId = crypto.randomBytes(24).toString('hex');
+      const tmpPath = path.join(FILE_XFER_DIR, `up_${transferId}.bin`);
+
+      const xfer = {
+        id: transferId,
+        kind: 'upload',
+        roomId: room.roomId,
+        clientId: client.clientId,
+        state: 'streaming',
+        fileName,
+        size: 0,
+        receivedBytes: 0,
+        tmpPath,
+        error: '',
+        savedPath: '',
+        relativePath: '',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + FILE_TRANSFER_TTL_MS,
+        waiters: [],
+      };
+      fileTransfers.set(transferId, xfer);
+
+      try {
+        const written = await streamRequestToTempFile(req, tmpPath, MAX_FILE_TRANSFER_BYTES, (n) => {
+          xfer.receivedBytes = n;
+        });
+        xfer.size = written;
+        xfer.receivedBytes = written;
+        xfer.state = 'pending';
+        evictFileTransfersIfNeeded();
+
+        writeSse(room.hostRes, 'command', {
+          clientId: client.clientId,
+          clientLabel: client.label,
+          command: {
+            type: 'downloadFileFromRelay',
+            transferId,
+            fileName,
+            targetDir,
+            mode,
+            size: written,
+          },
+        });
+
+        await waitForTransferDone(xfer, 65000);
+        if (xfer.state === 'ready') {
+          sendJson(res, 200, {
+            ok: true,
+            savedPath: xfer.savedPath,
+            relativePath: xfer.relativePath,
+            fileName: xfer.fileName,
+            size: xfer.size,
+          });
+        } else if (xfer.state === 'error') {
+          sendJson(res, 500, { ok: false, error: xfer.error || '电脑端保存文件失败' });
+        } else {
+          sendJson(res, 504, { ok: false, error: '等待电脑端拉取文件超时，请检查电脑网络连接。' });
+        }
+      } catch (err) {
+        removeFileTransfer(transferId);
+        sendJson(res, err?.statusCode || 500, { ok: false, error: err?.message || '上传失败' });
+      }
       return;
     }
 
@@ -1606,6 +2125,11 @@ setInterval(() => {
       roomsHubSubscribers.delete(sub);
     }
   }
+  for (const [id, xfer] of fileTransfers) {
+    if (now >= xfer.expiresAt && xfer.state !== 'streaming') {
+      removeFileTransfer(id);
+    }
+  }
   mcpGateway.tick(now);
 }, 15000).unref();
 
@@ -1647,6 +2171,8 @@ server.listen(CONFIG.port, CONFIG.host, () => {
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     mcpGateway.shutdown();
+    for (const id of [...fileTransfers.keys()]) removeFileTransfer(id);
+    try { fs.rmSync(FILE_XFER_DIR, { recursive: true, force: true }); } catch (_) {}
     for (const roomId of [...rooms.keys()]) {
       destroyRoom(roomId, 'relay_shutdown');
     }
