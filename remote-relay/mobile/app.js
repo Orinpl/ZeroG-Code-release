@@ -997,14 +997,162 @@
 
   function openDrawer() {
     drawerOpen = true;
+    if (dshDrawer) dshDrawer.style.transform = '';
+    if (drawerMask) drawerMask.style.opacity = '';
+    appView?.classList.remove('drawer-dragging');
     appView?.classList.add('drawer-open');
     renderDrawer();
   }
 
   function closeDrawer() {
     drawerOpen = false;
+    if (dshDrawer) dshDrawer.style.transform = '';
+    if (drawerMask) drawerMask.style.opacity = '';
+    appView?.classList.remove('drawer-dragging');
     appView?.classList.remove('drawer-open');
   }
+
+  // Mobile Touch Swipe Gestures for DSH Left Sidebar Drawer:
+  // Supports BOTH literal swipe-left (←) / swipe-right (→) AND physical drawer pull (→) / push (←)
+  // with 1:1 follow-the-finger physics, guarded against horizontal code/table scroll & vertical scroll.
+  (function initDrawerSwipeGestures() {
+    if (!appView || !dshDrawer) return;
+    let tracking = false;
+    let lockedAxis = ''; // '' | 'h' | 'v'
+    let dragMode = '';   // '' | 'pull-open' | 'push-close' | 'flick-open' | 'flick-close'
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let startAt = 0;
+    let drawerW = 288;
+
+    function isHorizScrollableTarget(node) {
+      let el = node && node.nodeType === 1 ? node : node?.parentElement;
+      while (el && el !== appView && el !== document.body) {
+        const tag = el.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) {
+          return true;
+        }
+        if (
+          el.classList?.contains('md-table-wrap') ||
+          el.classList?.contains('inline-diff') ||
+          el.classList?.contains('code-viewer') ||
+          el.classList?.contains('img-preview-bar') ||
+          el.classList?.contains('attach-preview-bar') ||
+          tag === 'PRE' ||
+          tag === 'TABLE'
+        ) {
+          if (el.scrollWidth > el.clientWidth + 4) return true;
+        }
+        el = el.parentElement;
+      }
+      return false;
+    }
+
+    function resetDragVisuals() {
+      appView.classList.remove('drawer-dragging');
+      dshDrawer.style.transform = '';
+      if (drawerMask) drawerMask.style.opacity = '';
+    }
+
+    appView.addEventListener('touchstart', (ev) => {
+      if (window.innerWidth >= 900) return;
+      if (currentView !== 'chat' || activeSheet) return;
+      if (imgLightbox && !imgLightbox.classList.contains('hidden')) return;
+      if (!ev.touches || ev.touches.length !== 1) return;
+      if (!drawerOpen && isHorizScrollableTarget(ev.target)) return;
+
+      const t = ev.touches[0];
+      tracking = true;
+      lockedAxis = '';
+      dragMode = '';
+      startX = t.clientX;
+      startY = t.clientY;
+      lastX = t.clientX;
+      startAt = Date.now();
+      drawerW = Math.max(220, dshDrawer.getBoundingClientRect().width || 288);
+    }, { passive: true });
+
+    appView.addEventListener('touchmove', (ev) => {
+      if (!tracking || !ev.touches || ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      lastX = t.clientX;
+
+      if (!lockedAxis) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+          lockedAxis = 'v';
+          tracking = false;
+          return;
+        }
+        if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+          lockedAxis = 'h';
+          if (!drawerOpen) {
+            // Left->Right drags drawer out 1:1; Right->Left triggers flick-open (左滑拉起左侧面板)
+            dragMode = dx > 0 ? 'pull-open' : 'flick-open';
+          } else {
+            // Right->Left pushes drawer shut 1:1; Left->Right triggers flick-close (右滑回到对话界面)
+            dragMode = dx < 0 ? 'push-close' : 'flick-close';
+          }
+          if (dragMode === 'pull-open' || dragMode === 'push-close') {
+            appView.classList.add('drawer-dragging');
+            if (dragMode === 'pull-open') renderDrawer();
+          }
+        } else {
+          return;
+        }
+      }
+
+      if (lockedAxis === 'h') {
+        if (dragMode === 'pull-open') {
+          const clamped = Math.max(0, Math.min(drawerW, dx));
+          dshDrawer.style.transform = `translateX(${clamped - drawerW}px)`;
+          if (drawerMask) drawerMask.style.opacity = String((clamped / drawerW).toFixed(3));
+        } else if (dragMode === 'push-close') {
+          const clamped = Math.min(0, Math.max(-drawerW, dx));
+          dshDrawer.style.transform = `translateX(${clamped}px)`;
+          if (drawerMask) drawerMask.style.opacity = String(((drawerW + clamped) / drawerW).toFixed(3));
+        }
+      }
+    }, { passive: true });
+
+    const finishTouch = () => {
+      if (!tracking) return;
+      const dx = lastX - startX;
+      const dt = Math.max(1, Date.now() - startAt);
+      const velocity = Math.abs(dx) / dt; // px/ms
+      const mode = dragMode;
+      const axis = lockedAxis;
+      tracking = false;
+      lockedAxis = '';
+      dragMode = '';
+
+      if (axis !== 'h') return;
+      resetDragVisuals();
+
+      if (mode === 'pull-open') {
+        if (dx > drawerW * 0.26 || (dx > 36 && velocity > 0.35)) openDrawer();
+        else closeDrawer();
+      } else if (mode === 'flick-open') {
+        if (dx < -54 || (dx < -34 && velocity > 0.38)) openDrawer();
+      } else if (mode === 'push-close') {
+        if (dx < -drawerW * 0.24 || (dx < -34 && velocity > 0.35)) closeDrawer();
+        else openDrawer();
+      } else if (mode === 'flick-close') {
+        if (dx > 54 || (dx > 34 && velocity > 0.38)) closeDrawer();
+      }
+    };
+
+    appView.addEventListener('touchend', finishTouch, { passive: true });
+    appView.addEventListener('touchcancel', () => {
+      if (!tracking) return;
+      tracking = false;
+      lockedAxis = '';
+      dragMode = '';
+      resetDragVisuals();
+    }, { passive: true });
+  })();
 
   function renderDrawer() {
     const list = Array.isArray(accountRooms) ? accountRooms : [];

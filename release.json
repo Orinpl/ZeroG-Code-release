@@ -4,16 +4,16 @@
   "displayName": "ZeroG Code",
   "version": "0.8.1",
   "chromeExtensionVersion": "2.8.4",
-  "remoteRelayVersion": "1.5.2",
+  "remoteRelayVersion": "1.5.3",
   "remoteApkVersion": "1.1.0",
   "vsix": "dist/zerog-code-0.8.1.vsix",
   "chromeExtensionZip": "dist/zerog-code-chrome-extension-2.8.4.zip",
   "remoteApk": "dist/zerog-remote-1.1.0.apk",
   "sha256": {
-    "dist/zerog-code-0.8.1.vsix": "1198f72f97edd16d684e8b9ae0e04dd261bb0d0a646940b08cabc6f9db40468c",
+    "dist/zerog-code-0.8.1.vsix": "3aed4b3feb687cc009d1df38b17fad47a475472df1949d1133d5db709318fc27",
     "dist/zerog-code-chrome-extension-2.8.4.zip": "b4b8cdec4a26eb24aafb2e7dcb7be8fa71c97497dc4caefbb8255a67e1468e0d",
     "dist/zerog-remote-1.1.0.apk": "6cbd3b8cf2e9b6678eced07dd2376b2335742952dcbd9a70994583c6b87336eb"
   },
   "repository": "https://github.com/Orinpl/ZeroG-Code-release",
-  "releasedAt": "2026-12-27T11:48:00+08:00"
+  "releasedAt": "2026-12-27T11:56:00+08:00"
 }

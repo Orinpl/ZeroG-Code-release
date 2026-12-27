@@ -2799,6 +2799,16 @@ button, input, select, textarea { font-family: inherit; }
   transform: translateX(0);
 }
 
+.dsh-frame.drawer-dragging .dsh-sidebar,
+.dsh-frame.drawer-dragging .dsh-drawer-mask {
+  transition: none !important;
+}
+
+.dsh-sidebar,
+.dsh-drawer-mask {
+  touch-action: pan-y;
+}
+
 @media (min-width: 900px) {
   .dsh-drawer-mask, .dsh-drawer-only, .dsh-menu-btn {
     display: none !important;
