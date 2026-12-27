@@ -3404,34 +3404,21 @@
     imgLightboxImg.src = '';
   }
 
-  function makeImageThumbnail(dataUrl) {
-    return new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const maxDim = 320;
-          let w = img.width || 1;
-          let h = img.height || 1;
-          if (w > maxDim || h > maxDim) {
-            const ratio = Math.min(maxDim / w, maxDim / h);
-            w = Math.max(1, Math.round(w * ratio));
-            h = Math.max(1, Math.round(h * ratio));
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, w, h);
-          const out = canvas.toDataURL('image/jpeg', 0.72);
-          const b64 = out.includes(',') ? out.split(',')[1] : '';
-          resolve({ thumbData: b64, thumbMimeType: 'image/jpeg' });
-        } catch (_) {
-          resolve({ thumbData: '', thumbMimeType: '' });
-        }
-      };
-      img.onerror = () => resolve({ thumbData: '', thumbMimeType: '' });
-      img.src = dataUrl;
-    });
+  const MAX_ORIGINAL_IMAGE_BYTES = 16 * 1024 * 1024;
+
+  function buildOriginalImageEntry(file, dataUrl) {
+    const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+    if (!base64) return null;
+    const mime = file.type || 'image/png';
+    // Send true original resolution with zero canvas downscale; mirror original directly for crisp previews
+    const keepInlineThumb = base64.length <= 4 * 1024 * 1024;
+    return {
+      name: file.name || 'image.png',
+      mimeType: mime,
+      data: base64,
+      thumbData: keepInlineThumb ? base64 : '',
+      thumbMimeType: keepInlineThumb ? mime : '',
+    };
   }
 
   // ─── Composer, Attachments & Slash Execution ───
@@ -6055,8 +6042,8 @@
   imageFileInput.addEventListener('change', async () => {
     const files = Array.from(imageFileInput.files || []).slice(0, 4);
     for (const f of files) {
-      if (f.size > 4 * 1024 * 1024) {
-        showToast(`图片 ${f.name} 超过 4MB 限制`);
+      if (f.size > MAX_ORIGINAL_IMAGE_BYTES) {
+        showToast(`图片 ${f.name} 超过 16MB 限制`);
         continue;
       }
       const dataUrl = await new Promise((resolve) => {
@@ -6065,17 +6052,8 @@
         reader.onerror = () => resolve('');
         reader.readAsDataURL(f);
       });
-      const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
-      if (base64) {
-        const thumb = await makeImageThumbnail(dataUrl);
-        pendingImages.push({
-          name: f.name,
-          mimeType: f.type || 'image/png',
-          data: base64,
-          thumbData: thumb.thumbData,
-          thumbMimeType: thumb.thumbMimeType,
-        });
-      }
+      const entry = buildOriginalImageEntry(f, dataUrl);
+      if (entry) pendingImages.push(entry);
     }
     imageFileInput.value = '';
     renderImagePreviews();
@@ -6092,23 +6070,16 @@
         return;
       }
       for (const f of files) {
-        if (f.type && f.type.startsWith('image/') && f.size <= 4 * 1024 * 1024) {
+        if (f.type && f.type.startsWith('image/') && f.size <= MAX_ORIGINAL_IMAGE_BYTES) {
           const dataUrl = await new Promise((resolve) => {
             const reader = new FileReader();
             reader.onload = () => resolve(String(reader.result || ''));
             reader.onerror = () => resolve('');
             reader.readAsDataURL(f);
           });
-          const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
-          if (base64) {
-            const thumb = await makeImageThumbnail(dataUrl);
-            pendingImages.push({
-              name: f.name,
-              mimeType: f.type || 'image/png',
-              data: base64,
-              thumbData: thumb.thumbData,
-              thumbMimeType: thumb.thumbMimeType,
-            });
+          const entry = buildOriginalImageEntry(f, dataUrl);
+          if (entry) {
+            pendingImages.push(entry);
             renderImagePreviews();
             updateComposerControls();
             continue;

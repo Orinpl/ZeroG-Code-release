@@ -3278,6 +3278,7 @@ button, input, select, textarea { font-family: inherit; }
   border-radius: 22px;
   background: var(--bg-card);
   box-shadow: 0 0 0 0.5px var(--border-strong), 0 4px 20px rgba(0, 0, 0, 0.26);
+  overflow: hidden;
 }
 
 .dsh-composer-input-wrap {
@@ -3305,23 +3306,38 @@ button, input, select, textarea { font-family: inherit; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-}
-
-.dsh-toolbar-left, .dsh-toolbar-right {
-  display: flex;
-  align-items: center;
   gap: 5px;
+  width: 100%;
   min-width: 0;
 }
 
+.dsh-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.dsh-toolbar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 62%;
+}
+
 .dsh-composer-card .attach-btn {
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   border-radius: 999px;
   border: none;
   background: transparent;
   color: var(--muted);
+  flex-shrink: 0;
 }
 .dsh-composer-card .attach-btn:hover, .dsh-composer-card .attach-btn:active {
   background: var(--hover);
@@ -3330,13 +3346,27 @@ button, input, select, textarea { font-family: inherit; }
 
 .dsh-composer-card .meta-pill {
   height: 28px;
-  padding: 0 9px;
+  padding: 0 8px;
+  gap: 4px;
   border-radius: 999px;
   border: none;
   background: rgba(255, 255, 255, 0.06);
   color: var(--fg-secondary);
-  font-size: 12px;
-  max-width: 145px;
+  font-size: 11.5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.dsh-composer-card .meta-pill > span:not(.mode-dot):not(.pill-caret) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-composer-card .meta-pill .mode-dot,
+.dsh-composer-card .meta-pill .pill-caret {
+  flex-shrink: 0;
 }
 .dsh-composer-card .meta-pill:hover, .dsh-composer-card .meta-pill:active {
   background: rgba(255, 255, 255, 0.12);
@@ -3344,10 +3374,24 @@ button, input, select, textarea { font-family: inherit; }
 }
 .dsh-composer-card .model-pill { max-width: 155px; }
 
+.dsh-composer-card .steer-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 /* DSH Crisp Circular Inverted Send Button */
 .dsh-composer-card .send-btn {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 999px;
   border: none;
   background: var(--primary-fill);
@@ -3366,6 +3410,14 @@ button, input, select, textarea { font-family: inherit; }
 .dsh-composer-card .send-btn.steer-mode {
   background: var(--accent);
   color: var(--primary-fg);
+}
+
+@media (max-width: 480px) {
+  .dsh-composer-card { padding: 9px 9px 7px; }
+  .dsh-composer-toolbar { gap: 4px; }
+  .dsh-toolbar-left, .dsh-toolbar-right { gap: 4px; }
+  .dsh-composer-card .meta-pill { padding: 0 7px; font-size: 11px; height: 27px; }
+  .dsh-composer-card .model-pill { max-width: 120px; }
 }
 
 .dsh-composer-dock {

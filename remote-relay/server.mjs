@@ -25,7 +25,7 @@ import { createMcpGateway } from './mcpGateway.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_DIR = path.join(__dirname, 'mobile');
-const RELAY_VERSION = '1.6.1';
+const RELAY_VERSION = '1.6.3';
 const MAX_FILE_TRANSFER_BYTES = 150 * 1024 * 1024;
 const MAX_TOTAL_TRANSFER_BYTES = 450 * 1024 * 1024;
 const FILE_TRANSFER_TTL_MS = 5 * 60 * 1000;
@@ -1129,7 +1129,7 @@ async function handleRequest(req, res) {
 
     // 5. Host Push Events / Snapshot (VS Code -> Relay -> Phones)
     if (method === 'POST' && pathname === '/api/host/push') {
-      const body = await readJsonBody(req, 8 * 1024 * 1024);
+      const body = await readJsonBody(req, 24 * 1024 * 1024);
       const roomId = String(body.roomId || '').trim();
       const token = getBearerToken(req, urlObj);
       const room = rooms.get(roomId);
@@ -1802,7 +1802,7 @@ async function handleRequest(req, res) {
 
     // 11. Phone Client Command (Phone -> Relay -> VS Code)
     if (method === 'POST' && pathname === '/api/client/command') {
-      const body = await readJsonBody(req, 8 * 1024 * 1024);
+      const body = await readJsonBody(req, 24 * 1024 * 1024);
       const roomId = String(body.roomId || '').trim();
       const token = getBearerToken(req, urlObj);
       const room = rooms.get(roomId);
