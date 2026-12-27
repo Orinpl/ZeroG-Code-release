@@ -204,7 +204,7 @@
 
   let pastSessions = [];
   let pastSessionsLoading = false;
-  let historyAllWorkspaces = false;
+  let historyAllWorkspaces = true;
   let historySearchQuery = '';
   let historySearchResults = null;
   let historySearchTimer = null;
