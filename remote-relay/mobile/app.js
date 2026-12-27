@@ -135,6 +135,14 @@
   const anyFileInput = document.getElementById('anyFileInput');
   const dirUploadInput = document.getElementById('dirUploadInput');
   const promptInput = document.getElementById('promptInput');
+  const voiceBtn = document.getElementById('voiceBtn');
+  const voiceRecordBar = document.getElementById('voiceRecordBar');
+  const voiceRecLabel = document.getElementById('voiceRecLabel');
+  const voiceWave = document.getElementById('voiceWave');
+  const voiceModeSwitchBtn = document.getElementById('voiceModeSwitchBtn');
+  const voiceCancelBtn = document.getElementById('voiceCancelBtn');
+  const voiceKeepBtn = document.getElementById('voiceKeepBtn');
+  const voiceSendNowBtn = document.getElementById('voiceSendNowBtn');
   const altBusyBtn = document.getElementById('altBusyBtn');
   const sendOrStopBtn = document.getElementById('sendOrStopBtn');
   const sendIcon = document.getElementById('sendIcon');
@@ -3144,6 +3152,22 @@
               .join('') +
             `</div>`
           : '';
+        const audioClips = Array.isArray(item.audioClips) ? item.audioClips : [];
+        const audioHtml = audioClips.length
+          ? `<div class="msg-audio-list">` +
+            audioClips
+              .map(
+                (ac) =>
+                  `<div class="msg-audio-item">` +
+                    `<span>🎙</span>` +
+                    (ac.data
+                      ? `<audio controls preload="none" src="data:${escHtml(ac.mimeType || 'audio/mp4')};base64,${ac.data}"></audio>`
+                      : `<span>${escHtml(ac.name || '语音消息')}</span>`) +
+                  `</div>`
+              )
+              .join('') +
+            `</div>`
+          : '';
         const extraImgCount = Math.max(0, (item.imageCount || 0) - previews.length);
         const imgTag = extraImgCount > 0 ? `<span class="file-chip">🖼 ${previews.length ? `+${extraImgCount}` : item.imageCount} 张图片</span>` : '';
         const srcTag = item.source === 'remote' ? '📱 手机' : '💻 电脑';
@@ -3162,6 +3186,7 @@
             `<div class="msg-user-meta"><span>${srcTag}</span>${steerTag}</div>` +
             (chips || imgTag ? `<div class="msg-user-chips">${chips}${imgTag}</div>` : '') +
             thumbsHtml +
+            audioHtml +
             `<div class="msg-user-text">${escHtml(item.text || '')}</div>` +
             actionsHtml +
           `</div>`
@@ -3453,13 +3478,24 @@
     }
     imagePreviewBar.classList.remove('hidden');
     imagePreviewBar.innerHTML = pendingImages
-      .map(
-        (img, i) =>
+      .map((img, i) => {
+        const isAudio = String(img.mimeType || '').startsWith('audio/') || img.mediaKind === 'audio';
+        if (isAudio) {
+          return (
+            `<div class="voice-preview-chip">` +
+              `<span>🎙 ${escHtml(img.name || '语音')}</span>` +
+              `<audio controls preload="metadata" src="data:${escHtml(img.mimeType || 'audio/mp4')};base64,${img.data}"></audio>` +
+              `<button type="button" data-rm-img="${i}">×</button>` +
+            `</div>`
+          );
+        }
+        return (
           `<div class="img-thumb">` +
             `<img src="data:${escHtml(img.mimeType)};base64,${img.data}" alt="${escHtml(img.name)}" data-preview-img="${i}" />` +
             `<button type="button" data-rm-img="${i}">×</button>` +
           `</div>`
-      )
+        );
+      })
       .join('');
   }
 
@@ -6171,6 +6207,502 @@
       if (it) openLightbox(`data:${it.mimeType};base64,${it.data}`, it.name);
     }
   });
+
+  // ─── Dual-Mode Voice Input (Audio Record Direct to AI + Speech-to-Text) ───
+  const VOICE_MODE_KEY = 'zerog_voice_mode_v1';
+  const WebSpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  let voiceState = {
+    active: false,
+    mode: '', // 'audio' | 'stt'
+    backend: '', // 'native-audio' | 'web-audio' | 'native-stt' | 'web-stt'
+    startedAt: 0,
+    mediaRecorder: null,
+    mediaStream: null,
+    audioCtx: null,
+    analyser: null,
+    rafId: 0,
+    chunks: [],
+    pendingAutoSend: false,
+    recognition: null,
+    sttBaseText: '',
+    sttFinalText: '',
+    sttCancelled: false,
+  };
+
+  function getPreferredVoiceMode() {
+    try {
+      const saved = localStorage.getItem(VOICE_MODE_KEY);
+      if (saved === 'audio' || saved === 'stt') return saved;
+    } catch (_) {}
+    // Default: 'audio' on Android APK (works 100% on Chinese ROMs without Google Speech); 'stt' on desktop/web with SpeechRecognition
+    if (nativeBridge && typeof nativeBridge.startAudioRecord === 'function') return 'audio';
+    return WebSpeechRec ? 'stt' : 'audio';
+  }
+
+  function setPreferredVoiceMode(mode) {
+    const m = mode === 'stt' ? 'stt' : 'audio';
+    try { localStorage.setItem(VOICE_MODE_KEY, m); } catch (_) {}
+    updateVoiceBtnTitle();
+  }
+
+  function updateVoiceBtnTitle() {
+    if (!voiceBtn) return;
+    const pref = getPreferredVoiceMode();
+    voiceBtn.title = pref === 'stt'
+      ? '语音转文字（点按开始 · 长按切到录音直发 AI）'
+      : '录音直发 AI（点按开始 · 长按切到语音转文字）';
+  }
+  updateVoiceBtnTitle();
+
+  function formatVoiceClock(ms) {
+    const sec = Math.max(0, Math.floor((ms || 0) / 1000));
+    const m = Math.floor(sec / 60);
+    const s = String(sec % 60).padStart(2, '0');
+    return `${m}:${s}`;
+  }
+
+  function setVoiceWaveLevel(level) {
+    if (!voiceWave) return;
+    const bars = voiceWave.querySelectorAll('span');
+    const lv = Math.max(0.08, Math.min(1, Number(level) || 0.1));
+    const weights = [0.55, 0.9, 1.0, 0.85, 0.5];
+    bars.forEach((b, i) => {
+      const jitter = 0.78 + Math.random() * 0.42;
+      const h = Math.round(4 + Math.min(1, lv * weights[i] * jitter) * 12);
+      b.style.height = `${h}px`;
+    });
+  }
+
+  function showVoiceBar(mode) {
+    if (!voiceRecordBar) return;
+    voiceRecordBar.classList.remove('hidden');
+    voiceRecordBar.classList.toggle('is-stt', mode === 'stt');
+    if (voiceBtn) voiceBtn.classList.add('is-recording');
+    if (voiceRecLabel) voiceRecLabel.textContent = mode === 'stt' ? '听写中 0:00' : '录音中 0:00';
+    if (voiceModeSwitchBtn) voiceModeSwitchBtn.textContent = mode === 'stt' ? '🔊 改录语音' : '⌨ 改转文字';
+  }
+
+  function hideVoiceBar() {
+    voiceState.active = false;
+    voiceState.mode = '';
+    voiceState.backend = '';
+    if (voiceState.rafId) {
+      cancelAnimationFrame(voiceState.rafId);
+      voiceState.rafId = 0;
+    }
+    if (voiceRecordBar) voiceRecordBar.classList.add('hidden');
+    if (voiceBtn) voiceBtn.classList.remove('is-recording');
+  }
+
+  function cleanupWebAudioCapture() {
+    if (voiceState.rafId) {
+      cancelAnimationFrame(voiceState.rafId);
+      voiceState.rafId = 0;
+    }
+    if (voiceState.audioCtx) {
+      try { voiceState.audioCtx.close(); } catch (_) {}
+      voiceState.audioCtx = null;
+      voiceState.analyser = null;
+    }
+    if (voiceState.mediaStream) {
+      try { voiceState.mediaStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      voiceState.mediaStream = null;
+    }
+    voiceState.mediaRecorder = null;
+  }
+
+  function appendSttTextToPrompt(text) {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    const cur = promptInput.value || '';
+    const sep = cur && !/[\s\n]$/.test(cur) ? ' ' : '';
+    promptInput.value = cur + sep + clean;
+    autoResizeInput();
+    updateComposerControls();
+    promptInput.focus();
+  }
+
+  function pushRecordedAudioClip({ name, mimeType, data, durationMs, sizeBytes, autoSend }) {
+    if (!data) return;
+    pendingImages.push({
+      name: name || 'voice.m4a',
+      mimeType: mimeType || 'audio/mp4',
+      data,
+      mediaKind: 'audio',
+      durationMs: Number(durationMs || 0),
+      sizeBytes: Number(sizeBytes || 0),
+      thumbData: '',
+      thumbMimeType: '',
+    });
+    renderImagePreviews();
+    updateComposerControls();
+    if (autoSend) {
+      submitPrompt('');
+    } else {
+      showToast(`✓ 已录制 ${name || '语音'}（可试听或补充文字后发送）`, 2400);
+    }
+  }
+
+  // Android Native Callbacks
+  window.__zerogNativeVoiceState = (st) => {
+    if (!st) return;
+    if (st.state === 'recording') {
+      voiceState.active = true;
+      voiceState.mode = 'audio';
+      voiceState.backend = 'native-audio';
+      voiceState.startedAt = st.startedAt || Date.now();
+      showVoiceBar('audio');
+    } else if (st.state === 'error') {
+      hideVoiceBar();
+      showToast(st.error || '录音失败', 3800);
+    } else {
+      hideVoiceBar();
+    }
+  };
+
+  window.__zerogNativeVoiceLevel = (level, elapsedMs) => {
+    if (!voiceState.active || voiceState.backend !== 'native-audio') return;
+    if (voiceRecLabel) voiceRecLabel.textContent = `录音中 ${formatVoiceClock(elapsedMs)}`;
+    setVoiceWaveLevel(level);
+  };
+
+  window.__zerogNativeAudioResult = (res) => {
+    hideVoiceBar();
+    if (!res || !res.ok || !res.data) {
+      if (res?.error) showToast(res.error, 3200);
+      return;
+    }
+    pushRecordedAudioClip(res);
+  };
+
+  window.__zerogNativeSttResult = (res) => {
+    hideVoiceBar();
+    if (!res) return;
+    if (res.ok && res.text) {
+      appendSttTextToPrompt(res.text);
+      showToast('✓ 语音已转文字', 1800);
+    } else if (res.fallbackToAudio) {
+      setPreferredVoiceMode('audio');
+      showToast(res.error || '未检测到系统语音服务，已自动切换为录音直发 AI', 3400);
+      startVoiceInput('audio');
+    } else if (!res.cancelled && res.error) {
+      showToast(res.error, 3000);
+    }
+  };
+
+  async function startWebAudioRecord() {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function' || typeof window.MediaRecorder === 'undefined') {
+      const hint = nativeBridge
+        ? '请更新到最新版 ZeroG Remote APK (v1.1.4+) 以启用原生麦克风录音'
+        : '当前 HTTP 页面被浏览器禁止访问麦克风，请使用 ZeroG Remote 客户端或 HTTPS 打开';
+      showToast(hint, 4200);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeCands = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg;codecs=opus'];
+      const chosenMime = mimeCands.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      const mr = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime, audioBitsPerSecond: 32000 }) : new MediaRecorder(stream);
+
+      voiceState.active = true;
+      voiceState.mode = 'audio';
+      voiceState.backend = 'web-audio';
+      voiceState.startedAt = Date.now();
+      voiceState.mediaStream = stream;
+      voiceState.mediaRecorder = mr;
+      voiceState.chunks = [];
+      voiceState.pendingAutoSend = false;
+
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) voiceState.chunks.push(ev.data);
+      };
+      mr.onstop = async () => {
+        const chunks = voiceState.chunks.slice();
+        const autoSend = voiceState.pendingAutoSend;
+        const durationMs = Math.max(200, Date.now() - voiceState.startedAt);
+        const rawMime = (mr.mimeType || chosenMime || 'audio/webm').split(';')[0];
+        cleanupWebAudioCapture();
+        hideVoiceBar();
+        if (!chunks.length) return;
+        const blob = new Blob(chunks, { type: rawMime });
+        if (blob.size < 100) {
+          showToast('录音时间太短，请重试', 2200);
+          return;
+        }
+        const dataUrl = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(blob);
+        });
+        const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+        const ext = rawMime.includes('mp4') ? 'm4a' : rawMime.includes('ogg') ? 'ogg' : 'webm';
+        const sec = Math.max(1, Math.round(durationMs / 1000));
+        pushRecordedAudioClip({
+          name: `voice-${sec}s.${ext}`,
+          mimeType: rawMime,
+          data: b64,
+          durationMs,
+          sizeBytes: blob.size,
+          autoSend,
+        });
+      };
+
+      // Live amplitude waveform
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) {
+          const actx = new AC();
+          const src = actx.createMediaStreamSource(stream);
+          const analyser = actx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          voiceState.audioCtx = actx;
+          voiceState.analyser = analyser;
+        }
+      } catch (_) {}
+
+      mr.start(250);
+      showVoiceBar('audio');
+
+      const dataArr = voiceState.analyser ? new Uint8Array(voiceState.analyser.frequencyBinCount) : null;
+      const tick = () => {
+        if (!voiceState.active || voiceState.backend !== 'web-audio') return;
+        const elapsed = Date.now() - voiceState.startedAt;
+        if (voiceRecLabel) voiceRecLabel.textContent = `录音中 ${formatVoiceClock(elapsed)}`;
+        let lv = 0.2;
+        if (voiceState.analyser && dataArr) {
+          voiceState.analyser.getByteTimeDomainData(dataArr);
+          let sum = 0;
+          for (let i = 0; i < dataArr.length; i++) {
+            const v = (dataArr[i] - 128) / 128;
+            sum += v * v;
+          }
+          lv = Math.min(1, Math.sqrt(sum / dataArr.length) * 3.8);
+        }
+        setVoiceWaveLevel(lv);
+        if (elapsed >= 180000) {
+          stopVoiceInput(false);
+          return;
+        }
+        voiceState.rafId = requestAnimationFrame(tick);
+      };
+      voiceState.rafId = requestAnimationFrame(tick);
+    } catch (err) {
+      cleanupWebAudioCapture();
+      hideVoiceBar();
+      showToast(`无法开启麦克风：${err?.message || err}`, 3600);
+    }
+  }
+
+  function startWebSpeechToText() {
+    if (!WebSpeechRec) {
+      setPreferredVoiceMode('audio');
+      showToast('当前浏览器不支持语音转文字，已切换为录音直发 AI', 3000);
+      startVoiceInput('audio');
+      return;
+    }
+    try {
+      const rec = new WebSpeechRec();
+      rec.lang = 'zh-CN';
+      rec.continuous = true;
+      rec.interimResults = true;
+
+      voiceState.active = true;
+      voiceState.mode = 'stt';
+      voiceState.backend = 'web-stt';
+      voiceState.startedAt = Date.now();
+      voiceState.recognition = rec;
+      voiceState.sttBaseText = promptInput.value || '';
+      voiceState.sttFinalText = '';
+      voiceState.sttCancelled = false;
+      voiceState.pendingAutoSend = false;
+
+      rec.onresult = (ev) => {
+        let finalPart = '';
+        let interimPart = '';
+        for (let i = 0; i < ev.results.length; i++) {
+          const r = ev.results[i];
+          if (r.isFinal) finalPart += r[0].transcript;
+          else interimPart += r[0].transcript;
+        }
+        voiceState.sttFinalText = finalPart;
+        const spoken = (finalPart + interimPart).trim();
+        const base = voiceState.sttBaseText;
+        const sep = base && spoken && !/[\s\n]$/.test(base) ? ' ' : '';
+        promptInput.value = base + sep + spoken;
+        autoResizeInput();
+        updateComposerControls();
+        setVoiceWaveLevel(interimPart ? 0.75 : 0.35);
+      };
+      rec.onerror = (ev) => {
+        const errCode = ev?.error || '';
+        if (errCode === 'no-speech' || errCode === 'aborted') return;
+        const wantFallback = errCode === 'service-not-allowed' || errCode === 'network' || errCode === 'not-allowed';
+        voiceState.recognition = null;
+        hideVoiceBar();
+        if (wantFallback && errCode !== 'not-allowed') {
+          showToast('浏览器语音转文字服务不可用，已切换为录音直发 AI', 3200);
+          startVoiceInput('audio');
+        } else {
+          showToast(`语音识别失败：${errCode || '请检查麦克风权限'}`, 3200);
+        }
+      };
+      rec.onend = () => {
+        const autoSend = voiceState.pendingAutoSend;
+        const cancelled = voiceState.sttCancelled;
+        voiceState.recognition = null;
+        if (cancelled) {
+          promptInput.value = voiceState.sttBaseText;
+          autoResizeInput();
+          updateComposerControls();
+        }
+        hideVoiceBar();
+        if (autoSend && !cancelled && promptInput.value.trim()) {
+          submitPrompt('');
+        }
+      };
+
+      rec.start();
+      showVoiceBar('stt');
+
+      const tick = () => {
+        if (!voiceState.active || voiceState.backend !== 'web-stt') return;
+        const elapsed = Date.now() - voiceState.startedAt;
+        if (voiceRecLabel) voiceRecLabel.textContent = `听写中 ${formatVoiceClock(elapsed)}`;
+        voiceState.rafId = requestAnimationFrame(tick);
+      };
+      voiceState.rafId = requestAnimationFrame(tick);
+    } catch (err) {
+      hideVoiceBar();
+      showToast(`启动听写失败：${err?.message || err}`, 3000);
+    }
+  }
+
+  function startVoiceInput(overrideMode = '') {
+    if (session?.readOnly) {
+      showToast('当前电脑端为仅查看模式，不允许发送语音');
+      return;
+    }
+    if (voiceState.active) {
+      stopVoiceInput(false);
+      return;
+    }
+    const mode = (overrideMode === 'audio' || overrideMode === 'stt') ? overrideMode : getPreferredVoiceMode();
+    if (mode === 'stt') {
+      if (nativeBridge && typeof nativeBridge.startSpeechToText === 'function') {
+        nativeBridge.startSpeechToText('zh-CN');
+      } else {
+        startWebSpeechToText();
+      }
+      return;
+    }
+    // mode === 'audio'
+    if (nativeBridge && typeof nativeBridge.startAudioRecord === 'function') {
+      nativeBridge.startAudioRecord();
+    } else {
+      startWebAudioRecord();
+    }
+  }
+
+  function stopVoiceInput(autoSend = false) {
+    if (!voiceState.active) return;
+    if (voiceState.backend === 'native-audio') {
+      try { nativeBridge?.stopAudioRecord(Boolean(autoSend)); } catch (_) { hideVoiceBar(); }
+      return;
+    }
+    if (voiceState.backend === 'web-audio') {
+      voiceState.pendingAutoSend = Boolean(autoSend);
+      try {
+        if (voiceState.mediaRecorder && voiceState.mediaRecorder.state !== 'inactive') {
+          voiceState.mediaRecorder.stop();
+        } else {
+          cleanupWebAudioCapture();
+          hideVoiceBar();
+        }
+      } catch (_) {
+        cleanupWebAudioCapture();
+        hideVoiceBar();
+      }
+      return;
+    }
+    if (voiceState.backend === 'web-stt') {
+      voiceState.pendingAutoSend = Boolean(autoSend);
+      voiceState.sttCancelled = false;
+      try { voiceState.recognition?.stop(); } catch (_) { hideVoiceBar(); }
+    }
+  }
+
+  function cancelVoiceInput() {
+    if (!voiceState.active) return;
+    if (voiceState.backend === 'native-audio') {
+      try { nativeBridge?.cancelAudioRecord(); } catch (_) {}
+      hideVoiceBar();
+      return;
+    }
+    if (voiceState.backend === 'web-audio') {
+      voiceState.chunks = [];
+      voiceState.pendingAutoSend = false;
+      try { voiceState.mediaRecorder?.stop(); } catch (_) {}
+      cleanupWebAudioCapture();
+      hideVoiceBar();
+      return;
+    }
+    if (voiceState.backend === 'web-stt') {
+      voiceState.sttCancelled = true;
+      voiceState.pendingAutoSend = false;
+      try { voiceState.recognition?.abort(); } catch (_) {}
+      promptInput.value = voiceState.sttBaseText;
+      autoResizeInput();
+      updateComposerControls();
+      hideVoiceBar();
+    }
+  }
+
+  if (voiceBtn) {
+    let lpTimer = null;
+    let lpFired = false;
+    const clearLp = () => {
+      if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; }
+    };
+    const togglePrefMode = () => {
+      const next = getPreferredVoiceMode() === 'stt' ? 'audio' : 'stt';
+      setPreferredVoiceMode(next);
+      vibrateAlert();
+      showToast(next === 'stt' ? '已切换语音模式：⌨ 语音转文字' : '已切换语音模式：🔊 录音直发 AI', 2400);
+    };
+    voiceBtn.addEventListener('touchstart', () => {
+      lpFired = false;
+      clearLp();
+      lpTimer = setTimeout(() => {
+        lpFired = true;
+        togglePrefMode();
+      }, 480);
+    }, { passive: true });
+    voiceBtn.addEventListener('touchend', clearLp, { passive: true });
+    voiceBtn.addEventListener('touchmove', clearLp, { passive: true });
+    voiceBtn.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      lpFired = true;
+      togglePrefMode();
+    });
+    voiceBtn.addEventListener('click', () => {
+      if (lpFired) { lpFired = false; return; }
+      startVoiceInput();
+    });
+  }
+
+  if (voiceCancelBtn) voiceCancelBtn.addEventListener('click', () => cancelVoiceInput());
+  if (voiceKeepBtn) voiceKeepBtn.addEventListener('click', () => stopVoiceInput(false));
+  if (voiceSendNowBtn) voiceSendNowBtn.addEventListener('click', () => stopVoiceInput(true));
+  if (voiceModeSwitchBtn) {
+    voiceModeSwitchBtn.addEventListener('click', () => {
+      const nextMode = voiceState.mode === 'stt' ? 'audio' : 'stt';
+      cancelVoiceInput();
+      setPreferredVoiceMode(nextMode);
+      setTimeout(() => startVoiceInput(nextMode), 80);
+    });
+  }
 
   // ─── Boot Sequence (Dual-Mode LAN Direct & VPS Relay + DSH Hub) ───
   async function boot() {

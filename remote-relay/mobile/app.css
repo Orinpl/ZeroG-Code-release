@@ -3416,8 +3416,185 @@ button, input, select, textarea { font-family: inherit; }
   .dsh-composer-card { padding: 9px 9px 7px; }
   .dsh-composer-toolbar { gap: 4px; }
   .dsh-toolbar-left, .dsh-toolbar-right { gap: 4px; }
+  .dsh-composer-card .attach-btn { width: 26px; height: 26px; }
   .dsh-composer-card .meta-pill { padding: 0 7px; font-size: 11px; height: 27px; }
-  .dsh-composer-card .model-pill { max-width: 120px; }
+  .dsh-composer-card .model-pill { max-width: 102px; }
+  .dsh-composer-card .voice-btn,
+  .dsh-composer-card .steer-btn,
+  .dsh-composer-card .send-btn { width: 28px; height: 28px; }
+}
+
+/* ─── Voice Input UI (Dual-Mode: Audio Record + Speech-to-Text) ─── */
+.voice-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.voice-btn:hover, .voice-btn:active {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--fg);
+}
+.voice-btn.is-recording {
+  background: rgba(242, 90, 90, 0.22);
+  color: var(--red);
+  box-shadow: inset 0 0 0 1px rgba(242, 90, 90, 0.55);
+  animation: pulse 1.1s infinite;
+}
+
+.voice-rec-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 14px;
+  background: rgba(242, 90, 90, 0.1);
+  border: 0.5px solid rgba(242, 90, 90, 0.35);
+}
+.voice-rec-bar.is-stt {
+  background: rgba(122, 170, 255, 0.1);
+  border-color: rgba(122, 170, 255, 0.35);
+}
+.voice-rec-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.voice-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--red);
+  flex-shrink: 0;
+  animation: pulse 1s infinite;
+}
+.voice-rec-bar.is-stt .voice-rec-dot {
+  background: var(--accent);
+}
+.voice-rec-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.voice-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 16px;
+}
+.voice-wave span {
+  display: block;
+  width: 2.5px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--red);
+  transition: height 0.09s ease;
+}
+.voice-rec-bar.is-stt .voice-wave span {
+  background: var(--accent);
+}
+.voice-rec-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.voice-mode-chip {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0.5px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.voice-act-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.voice-act-btn.cancel {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+}
+.voice-act-btn.keep {
+  background: rgba(74, 222, 128, 0.18);
+  color: var(--green);
+}
+.voice-act-btn.send {
+  background: var(--primary-fill);
+  color: var(--primary-fg);
+}
+
+.voice-preview-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 12px;
+  background: rgba(122, 170, 255, 0.12);
+  border: 0.5px solid rgba(122, 170, 255, 0.35);
+  color: var(--fg);
+  font-size: 12px;
+  max-width: 100%;
+}
+.voice-preview-chip audio {
+  height: 26px;
+  max-width: 165px;
+}
+.voice-preview-chip button {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(0, 0, 0, 0.4);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.msg-audio-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.msg-audio-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 0.5px solid var(--border-strong);
+  max-width: 100%;
+}
+.msg-audio-item audio {
+  height: 28px;
+  max-width: 210px;
 }
 
 .dsh-composer-dock {

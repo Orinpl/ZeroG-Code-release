@@ -9,7 +9,7 @@
   <title>ZeroG Remote</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/app.css?v=1.6.3" />
+  <link rel="stylesheet" href="/app.css?v=1.7.0" />
 </head>
 <body>
   <!-- Login Screen (DSH Clean Surface — Account / Access Key / LAN Open) -->
@@ -387,6 +387,22 @@
               ></textarea>
             </div>
 
+            <div id="voiceRecordBar" class="voice-rec-bar hidden">
+              <div class="voice-rec-left">
+                <span class="voice-rec-dot"></span>
+                <span id="voiceRecLabel" class="voice-rec-label">录音中 0:00</span>
+                <div id="voiceWave" class="voice-wave" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span><span></span>
+                </div>
+              </div>
+              <div class="voice-rec-actions">
+                <button id="voiceModeSwitchBtn" class="voice-mode-chip" type="button" title="切换录音直发 AI / 语音转文字">⌨ 转文字</button>
+                <button id="voiceCancelBtn" class="voice-act-btn cancel" type="button" title="取消">✕</button>
+                <button id="voiceKeepBtn" class="voice-act-btn keep" type="button" title="完成并放入输入框">✓</button>
+                <button id="voiceSendNowBtn" class="voice-act-btn send" type="button" title="立即发送给 AI">↑</button>
+              </div>
+            </div>
+
             <div class="dsh-composer-toolbar">
               <div class="dsh-toolbar-left">
                 <label class="attach-btn" title="添加图片">
@@ -413,6 +429,11 @@
                 <button id="modelChipBtn" class="meta-pill model-pill" type="button">
                   <span id="modelChipLabel">Model</span>
                   <span class="pill-caret">▾</span>
+                </button>
+                <button id="voiceBtn" class="voice-btn" type="button" title="语音输入（点按开始 · 长按切换录音直发 / 语音转文字）">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
+                    <path d="M8 10.5a2.5 2.5 0 0 0 2.5-2.5V3.5a2.5 2.5 0 0 0-5 0V8A2.5 2.5 0 0 0 8 10.5Zm4.25-2.5a.75.75 0 0 1 .75.75 5 5 0 0 1-4.25 4.944V15h2a.75.75 0 0 1 0 1.5h-5.5a.75.75 0 0 1 0-1.5h2v-1.306A5 5 0 0 1 3 8.75a.75.75 0 0 1 1.5 0 3.5 3.5 0 1 0 7 0 .75.75 0 0 1 .75-.75Z"/>
+                  </svg>
                 </button>
                 <button id="altBusyBtn" class="steer-btn hidden" type="button" title="排队发送 / 中途纠偏">⏳</button>
                 <button id="sendOrStopBtn" class="send-btn" type="button" title="发送 / 停止">
@@ -465,6 +486,6 @@
     <div id="imgLightboxCaption" class="img-lightbox-caption"></div>
   </div>
 
-  <script src="/app.js?v=1.6.3"></script>
+  <script src="/app.js?v=1.7.0"></script>
 </body>
 </html>
