@@ -1013,36 +1013,69 @@
   }
 
   // Mobile Touch Swipe Gestures for DSH Left Sidebar Drawer:
-  // Supports BOTH literal swipe-left (←) / swipe-right (→) AND physical drawer pull (→) / push (←)
-  // with 1:1 follow-the-finger physics, guarded against horizontal code/table scroll & vertical scroll.
+  // Strictly physical single-direction gestures:
+  //   - Drawer CLOSED: ONLY Left->Right (→) drag pulls the left drawer open (never Left swipe ←)
+  //   - Drawer OPEN:   ONLY Right->Left (←) drag pushes the left drawer closed back to chat
+  // Strongly guarded against composer/input/clipboard/code/tool-output/horizontal-scroll & text selection.
   (function initDrawerSwipeGestures() {
     if (!appView || !dshDrawer) return;
     let tracking = false;
     let lockedAxis = ''; // '' | 'h' | 'v'
-    let dragMode = '';   // '' | 'pull-open' | 'push-close' | 'flick-open' | 'flick-close'
+    let dragMode = '';   // '' | 'pull-open' | 'push-close'
     let startX = 0;
     let startY = 0;
     let lastX = 0;
     let startAt = 0;
     let drawerW = 288;
 
-    function isHorizScrollableTarget(node) {
+    function shouldIgnoreSwipeTarget(node) {
+      try {
+        const sel = window.getSelection?.();
+        if (sel && !sel.isCollapsed && String(sel.toString() || '').length > 0) return true;
+      } catch (_) {}
+
       let el = node && node.nodeType === 1 ? node : node?.parentElement;
       while (el && el !== appView && el !== document.body) {
         const tag = el.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) {
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          tag === 'PRE' ||
+          tag === 'CODE' ||
+          tag === 'TABLE' ||
+          el.isContentEditable
+        ) {
           return true;
         }
+        const cl = el.classList;
         if (
-          el.classList?.contains('md-table-wrap') ||
-          el.classList?.contains('inline-diff') ||
-          el.classList?.contains('code-viewer') ||
-          el.classList?.contains('img-preview-bar') ||
-          el.classList?.contains('attach-preview-bar') ||
-          tag === 'PRE' ||
-          tag === 'TABLE'
+          cl && (
+            cl.contains('composer') ||
+            cl.contains('dsh-composer-wrap') ||
+            cl.contains('dsh-composer-card') ||
+            cl.contains('perm-tray') ||
+            cl.contains('elicit-tray') ||
+            cl.contains('find-bar') ||
+            cl.contains('pinned-prompt-bar') ||
+            cl.contains('topbar') ||
+            cl.contains('tool-output-box') ||
+            cl.contains('perm-desc') ||
+            cl.contains('md-table-wrap') ||
+            cl.contains('inline-diff') ||
+            cl.contains('code-viewer') ||
+            cl.contains('img-preview-bar') ||
+            cl.contains('attach-preview-bar')
+          )
         ) {
-          if (el.scrollWidth > el.clientWidth + 4) return true;
+          return true;
+        }
+        // Any ancestor that actually scrolls horizontally (e.g. long code/clipboard text blocks)
+        if (el.scrollWidth > el.clientWidth + 4) {
+          try {
+            const ox = window.getComputedStyle(el).overflowX;
+            if (ox === 'auto' || ox === 'scroll') return true;
+          } catch (_) {}
         }
         el = el.parentElement;
       }
@@ -1060,7 +1093,7 @@
       if (currentView !== 'chat' || activeSheet) return;
       if (imgLightbox && !imgLightbox.classList.contains('hidden')) return;
       if (!ev.touches || ev.touches.length !== 1) return;
-      if (!drawerOpen && isHorizScrollableTarget(ev.target)) return;
+      if (!drawerOpen && shouldIgnoreSwipeTarget(ev.target)) return;
 
       const t = ev.touches[0];
       tracking = true;
@@ -1081,26 +1114,40 @@
       lastX = t.clientX;
 
       if (!lockedAxis) {
-        if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+        if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx) * 0.75) {
           lockedAxis = 'v';
           tracking = false;
           return;
         }
-        if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-          lockedAxis = 'h';
-          if (!drawerOpen) {
-            // Left->Right drags drawer out 1:1; Right->Left triggers flick-open (左滑拉起左侧面板)
-            dragMode = dx > 0 ? 'pull-open' : 'flick-open';
-          } else {
-            // Right->Left pushes drawer shut 1:1; Left->Right triggers flick-close (右滑回到对话界面)
-            dragMode = dx < 0 ? 'push-close' : 'flick-close';
+        if (!drawerOpen) {
+          // Drawer closed: ONLY deliberate Left->Right pull (dx > 0) opens left panel; ignore Left swipe (dx < 0)
+          if (dx < -10) {
+            lockedAxis = 'v';
+            tracking = false;
+            return;
           }
-          if (dragMode === 'pull-open' || dragMode === 'push-close') {
+          if (dx > 22 && dx > Math.abs(dy) * 2.0) {
+            lockedAxis = 'h';
+            dragMode = 'pull-open';
             appView.classList.add('drawer-dragging');
-            if (dragMode === 'pull-open') renderDrawer();
+            renderDrawer();
+          } else {
+            return;
           }
         } else {
-          return;
+          // Drawer open: ONLY Right->Left push (dx < 0) closes left panel back to chat
+          if (dx > 12) {
+            lockedAxis = 'v';
+            tracking = false;
+            return;
+          }
+          if (dx < -16 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+            lockedAxis = 'h';
+            dragMode = 'push-close';
+            appView.classList.add('drawer-dragging');
+          } else {
+            return;
+          }
         }
       }
 
@@ -1132,15 +1179,11 @@
       resetDragVisuals();
 
       if (mode === 'pull-open') {
-        if (dx > drawerW * 0.26 || (dx > 36 && velocity > 0.35)) openDrawer();
+        if (dx > drawerW * 0.30 || (dx > 52 && velocity > 0.42)) openDrawer();
         else closeDrawer();
-      } else if (mode === 'flick-open') {
-        if (dx < -54 || (dx < -34 && velocity > 0.38)) openDrawer();
       } else if (mode === 'push-close') {
-        if (dx < -drawerW * 0.24 || (dx < -34 && velocity > 0.35)) closeDrawer();
+        if (dx < -drawerW * 0.25 || (dx < -40 && velocity > 0.35)) closeDrawer();
         else openDrawer();
-      } else if (mode === 'flick-close') {
-        if (dx > 54 || (dx > 34 && velocity > 0.38)) closeDrawer();
       }
     };
 
