@@ -476,8 +476,21 @@
     return null;
   }
 
+  const DOWNLOADABLE_BIN_EXTS = /\.(apk|vsix|zip|7z|rar|tar|gz|tgz|pdf|exe|dmg|pkg|msi|deb|rpm|png|jpg|jpeg|webp|gif|mp4|mov|mkv|webm|mp3|wav|m4a|docx|xlsx|pptx)$/i;
+
+  function normalizeFileHrefPath(rawHref) {
+    let s = String(rawHref || '').trim();
+    try { s = decodeURIComponent(s); } catch (_) {}
+    if (/^file:\/\/\/[A-Za-z]:/i.test(s)) return s.replace(/^file:\/\/\//i, '');
+    if (/^file:\/\//i.test(s)) return s.replace(/^file:\/\//i, '');
+    return s;
+  }
+
   function buildCodeLinkHtml(loc, label) {
     const shortBase = (loc.path.split(/[\\/]/).pop() || loc.path);
+    if (!loc.startLine && DOWNLOADABLE_BIN_EXTS.test(loc.path)) {
+      return `<button type="button" class="code-link-chip" data-direct-download="${escHtml(loc.path)}" data-download-name="${escHtml(shortBase)}" title="点击直接从电脑下载到手机">⬇ ${escHtml(label || shortBase)}</button>`;
+    }
     const autoLabel = loc.startLine
       ? (loc.endLine && loc.endLine !== loc.startLine ? `${shortBase}:${loc.startLine}-${loc.endLine}` : `${shortBase}:${loc.startLine}`)
       : shortBase;
@@ -541,7 +554,7 @@
       if (/^https?:\/\//i.test(href)) {
         return putSlot(`<a href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
       }
-      const cleaned = href.replace(/^file:\/\/\/?/i, '');
+      const cleaned = normalizeFileHrefPath(href);
       const loc = parseCodeLocationToken(cleaned);
       if (loc) {
         return putSlot(buildCodeLinkHtml(loc, label.replace(/&amp;/g, '&')));
@@ -5886,6 +5899,16 @@
     const lbImg = ev.target.closest('[data-lightbox-src]');
     if (lbImg) {
       openLightbox(lbImg.getAttribute('data-lightbox-src'), lbImg.getAttribute('data-lightbox-cap') || '');
+      return;
+    }
+
+    const directDl = ev.target.closest('[data-direct-download]');
+    if (directDl) {
+      ev.stopPropagation();
+      downloadFileFromPc(
+        directDl.getAttribute('data-direct-download') || '',
+        directDl.getAttribute('data-download-name') || ''
+      );
       return;
     }
 
